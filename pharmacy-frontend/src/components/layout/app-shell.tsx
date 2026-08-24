@@ -11,6 +11,7 @@ import {
   ClipboardList,
   Boxes,
   ContactRound,
+  FileText,
   FileClock,
   LayoutDashboard,
   LogOut,
@@ -41,6 +42,8 @@ import {
 } from "@/features/auth/access-control";
 import { useAuthStore } from "@/features/auth/store/auth-store";
 import { useCartStore } from "@/features/pos/store/cart-store";
+import { NotificationMenu } from "@/features/notifications/components/notification-menu";
+import { PeripheralHealthBar } from "@/features/terminals/components/peripheral-health-bar";
 import {
   type BranchSummary,
   terminalGateway,
@@ -90,6 +93,13 @@ export const appNavigation: NavigationItem[] = [
     section: "Operations",
   },
   {
+    href: "/prescriptions",
+    icon: FileText,
+    label: "Prescriptions",
+    access: { allOf: [PERMISSIONS.PRESCRIPTION_READ] },
+    section: "Operations",
+  },
+  {
     href: "/inventory",
     icon: Boxes,
     label: "Inventory",
@@ -108,6 +118,13 @@ export const appNavigation: NavigationItem[] = [
     icon: ClipboardList,
     label: "Purchase orders",
     access: { allOf: [PERMISSIONS.PURCHASE_ORDER_READ] },
+    section: "Operations",
+  },
+  {
+    href: "/procurement/grn/new",
+    icon: RefreshCw,
+    label: "Receive stock (GRN)",
+    access: { allOf: [PERMISSIONS.INVENTORY_RECEIVE] },
     section: "Operations",
   },
   {
@@ -165,6 +182,7 @@ export const appNavigation: NavigationItem[] = [
     href: "/system",
     icon: Activity,
     label: "System health",
+    access: { anyOf: [PERMISSIONS.TERMINAL_MANAGE, PERMISSIONS.SETTINGS_MANAGE] },
     section: "Management",
   },
 ];
@@ -241,6 +259,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const routeAllowed = canAccessPath(pathname, session.user.permissions);
   const shiftAccess = canAccess(session.user.permissions, {
     anyOf: [PERMISSIONS.SHIFT_OPEN, PERMISSIONS.SHIFT_CLOSE],
+  });
+  const peripheralHealthAccess = canAccess(session.user.permissions, {
+    anyOf: [
+      PERMISSIONS.POS_SELL,
+      PERMISSIONS.INVENTORY_READ,
+      PERMISSIONS.TERMINAL_READ,
+      PERMISSIONS.TERMINAL_MANAGE,
+    ],
   });
   const initials = session.user.displayName
     .split(" ")
@@ -416,6 +442,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="ml-auto flex items-center gap-3">
+            <NotificationMenu branchId={session.user.activeBranch.id} />
             {shiftAccess ? (
               <Link
                 href="/shifts/current"
@@ -470,6 +497,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </details>
           </div>
         </header>
+
+        {peripheralHealthAccess ? (
+          <PeripheralHealthBar
+            canConfigure={session.user.permissions.includes(PERMISSIONS.TERMINAL_READ)}
+          />
+        ) : null}
 
         <main className="mx-auto w-full max-w-[1500px] px-4 py-6 print:max-w-none print:p-0 sm:px-6 sm:py-8">
           {branchError ? (
