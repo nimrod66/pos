@@ -153,7 +153,9 @@ export const useCartStore = create<CartStore>()(
         set({ checkoutKey: null, mpesaReference });
       },
       setPaymentMethod(paymentMethod) {
-        set({ checkoutKey: null, paymentMethod });
+        if (get().paymentMethod !== paymentMethod) {
+          set({ checkoutKey: null, paymentMethod, payments: [] });
+        }
       },
       setPharmacistApproved(pharmacistApproved) {
         set({ checkoutKey: null, pharmacistApproved });
@@ -220,6 +222,7 @@ export const useCartStore = create<CartStore>()(
         cashTendered: state.cashTendered,
         checkoutKey: state.checkoutKey,
         customerId: state.customerId,
+        creditAmount: state.creditAmount,
         lines: state.lines,
         mpesaMode: state.mpesaMode,
         mpesaPhone: state.mpesaPhone,

@@ -350,7 +350,7 @@ export function SaleDetailPage() {
             {sale.payments.map((payment, index) => (
               <div className={index ? "mt-2" : ""} key={`${payment.method}-${index}`}>
                 <div className="flex justify-between gap-4">
-                  <span>{payment.method === "MPESA" ? "M-Pesa" : "Cash"}</span>
+                  <span>{payment.method === "MPESA" ? "M-Pesa" : payment.method === "CREDIT" ? "Credit" : "Cash"}</span>
                   <strong>{formatKes(payment.amount)}</strong>
                 </div>
                 {payment.reference ? (
@@ -373,6 +373,12 @@ export function SaleDetailPage() {
                 <span>{formatKes(sale.changeDue)}</span>
               </div>
             ) : null}
+            {Number(sale.amountOwed ?? 0) > 0 && (
+              <div className="mt-1 flex justify-between gap-4 font-semibold">
+                <span>Amount owed</span>
+                <span>{formatKes(sale.amountOwed!)}</span>
+              </div>
+            )}
           </div>
           <p className="relative mt-6 text-center text-xs text-[var(--text-muted)]">
             {settings.receiptFooter}

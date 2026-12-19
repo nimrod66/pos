@@ -77,8 +77,8 @@ export function PaymentsPage({ showHeader = true }: { showHeader?: boolean }) {
 
   useEffect(() => {
     if (!formInsurerId) {
-      setBatches([]);
-      return;
+      const timer = window.setTimeout(() => setBatches([]), 0);
+      return () => window.clearTimeout(timer);
     }
     let active = true;
     insuranceGateway.listBatches(formInsurerId).then((b) => {

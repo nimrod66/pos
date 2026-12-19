@@ -248,10 +248,25 @@ export interface ReceiveStockInput {
   remarks?: string;
 }
 
+export interface CheckoutOrigin {
+  cashierId: string;
+  branchId: string;
+  shiftId: string;
+}
+
 export interface CheckoutInput {
   idempotencyKey: string;
+  origin?: CheckoutOrigin;
   customerId?: string;
-  items: Array<{ lineId?: string; medicineId: string; quantity: number; discountPercent?: number; sellingUnitId?: string; unitConversion?: number }>;
+  items: Array<{
+    lineId?: string;
+    medicineId: string;
+    quantity: number;
+    discountPercent?: number;
+    sellingUnitId?: string;
+    unitConversion?: number;
+    expectedUnitPrice?: string;
+  }>;
   paymentMethod: PaymentMethod;
   mpesaMode: "STK" | "MANUAL";
   mpesaPhone: string;

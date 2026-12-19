@@ -23,7 +23,9 @@ export function BarcodeScanner({ onDetected, onClose }: BarcodeScannerProps) {
   const streamRef = useRef<MediaStream | null>(null);
   const lastScanRef = useRef<{ text: string; at: number }>({ text: "", at: 0 });
   const continuousRef = useRef(continuous);
-  continuousRef.current = continuous;
+  useEffect(() => {
+    continuousRef.current = continuous;
+  }, [continuous]);
 
   const startCamera = useCallback(async () => {
     try {

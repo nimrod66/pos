@@ -4,7 +4,7 @@ import { Banknote, CreditCard, Minus, PackageSearch, Plus, ScanLine, Search, Shi
 import Link from "next/link";
 import Image from "next/image";
 import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { PrimaryButton } from "@/components/ui/buttons";
 import { FormError, Input, Select } from "@/components/ui/form-controls";
@@ -12,12 +12,20 @@ import { Modal } from "@/components/ui/modal";
 import { uuid } from "@/lib/uuid";
 import { PERMISSIONS } from "@/features/auth/access-control";
 import { usePermission } from "@/features/auth/hooks/use-permission";
+import { useAuthStore } from "@/features/auth/store/auth-store";
 import {
   type Customer,
   operationsGateway,
 } from "@/features/operations/operations-gateway";
 import { recordOperationalEvent } from "@/features/operations/operational-metrics";
 import { useCartStore } from "@/features/pos/store/cart-store";
+import {
+  belongsToCashier,
+  OFFLINE_SALES_KEY,
+  queueOfflineSale,
+  readOfflineSales,
+  replayOfflineSales,
+} from "@/features/pos/store/offline-sales";
 import { medicineImage } from "@/features/medicines/lib/medicine-image";
 import { BarcodeScanner } from "@/features/pos/components/barcode-scanner";
 import {
@@ -32,13 +40,13 @@ import {
 } from "@/features/terminals/terminal-gateway";
 import { getLastConnectorBarcode } from "@/features/terminals/local-hardware-connector";
 import {
-  addMoney,
   centsToMoney,
   formatKes,
   moneyToCents,
   multiplyMoney,
 } from "@/features/workspace/lib/money";
 import { stockForMedicine } from "@/features/workspace/lib/workspace-helpers";
+import { calculateCheckoutPayments, checkoutLineCents } from "@/features/workspace/lib/checkout-payments";
 import {
   getWorkspaceErrorMessage,
   useWorkspaceQuery,
@@ -51,6 +59,15 @@ import { cn } from "@/lib/cn";
 import { useDrugInteractions } from "@/features/drug-interactions/use-drug-interactions";
 import { SEVERITY_STYLES } from "@/features/drug-interactions/types";
 
+function subscribeToNetwork(listener: () => void) {
+  window.addEventListener("online", listener);
+  window.addEventListener("offline", listener);
+  return () => {
+    window.removeEventListener("online", listener);
+    window.removeEventListener("offline", listener);
+  };
+}
+
 export function PosPage() {
   const router = useRouter();
   const medicines = useWorkspaceQuery((state) => state.medicines);
@@ -60,6 +77,8 @@ export function PosPage() {
   const currentShiftId = useWorkspaceQuery((state) => state.currentShiftId);
   const shifts = useWorkspaceQuery((state) => state.shifts);
   const sales = useWorkspaceQuery((state) => state.sales);
+  const cashierId = useAuthStore((state) => state.session?.user.id);
+  const branchId = useAuthStore((state) => state.session?.user.activeBranch.id);
   const canApprovePrescription = usePermission(
     PERMISSIONS.PRESCRIPTION_APPROVE,
   );
@@ -92,6 +111,7 @@ export function PosPage() {
   const payments = useCartStore((state) => state.payments);
   const addPayment = useCartStore((state) => state.addPayment);
   const removePayment = useCartStore((state) => state.removePayment);
+  const updatePayment = useCartStore((state) => state.updatePayment);
   const setPrescriptionReferenceId = useCartStore(
     (state) => state.setPrescriptionReferenceId,
   );
@@ -115,8 +135,11 @@ export function PosPage() {
   const [scanTone, setScanTone] = useState<"info" | "success" | "warn" | "error">("info");
   const [showScanner, setShowScanner] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [isOnline, setIsOnline] = useState(navigator.onLine);
-  const [pendingOfflineSales, setPendingOfflineSales] = useState(0);
+  const isOnline = useSyncExternalStore(subscribeToNetwork, () => navigator.onLine, () => true);
+  const [queuedSales, setQueuedSales] = useState(readOfflineSales);
+  const [showQueuedSales, setShowQueuedSales] = useState(false);
+  const [replayingSales, setReplayingSales] = useState(false);
+  const checkoutInFlight = useRef(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const drugInteractions = useDrugInteractions();
 
@@ -151,16 +174,9 @@ export function PosPage() {
   function loadSuspended(): SuspendedSale[] {
     try { return JSON.parse(localStorage.getItem(SUSPENDED_KEY) ?? "[]") as SuspendedSale[]; } catch { return []; }
   }
-  const [suspendedSales, setSuspendedSales] = useState<SuspendedSale[]>([]);
+  const [suspendedSales, setSuspendedSales] = useState<SuspendedSale[]>(loadSuspended);
   const [showSuspended, setShowSuspended] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
-
-  useEffect(() => {
-    setSuspendedSales(loadSuspended());
-    if (!localStorage.getItem(SUSPENDED_KEY)) {
-      localStorage.setItem(SUSPENDED_KEY, "[]");
-    }
-  }, []);
 
   function persistSuspended(next: SuspendedSale[]) {
     setSuspendedSales(next);
@@ -191,58 +207,62 @@ export function PosPage() {
     };
   }, []);
 
+  async function syncQueuedSales() {
+    if (!navigator.onLine || !readOfflineSales().length) return;
+    setReplayingSales(true);
+    try {
+      await replayOfflineSales(
+        () => {
+          const user = useAuthStore.getState().session?.user;
+          return user ? { cashierId: user.id, branchId: user.activeBranch.id } : undefined;
+        },
+        async (sale) => {
+          try {
+            await workspaceGateway.completeSale(sale);
+            void recordOperationalEvent({
+              eventType: "OFFLINE_QUEUE",
+              status: "SUCCESS",
+              reasonCode: "SALE_REPLAYED",
+              source: "pos-offline-queue",
+              idempotencyKey: sale.idempotencyKey,
+            });
+          } catch (error) {
+            void recordOperationalEvent({
+              eventType: "OFFLINE_QUEUE",
+              status: "FAILED",
+              reasonCode: error instanceof WorkspaceError ? error.code : "REPLAY_FAILED",
+              source: "pos-offline-queue",
+              idempotencyKey: sale.idempotencyKey,
+              details: getWorkspaceErrorMessage(error, "Offline sale replay failed."),
+            });
+            throw error;
+          }
+        },
+        (error) => getWorkspaceErrorMessage(error, "The sale could not sync. Retry when the server is available."),
+      );
+    } catch {
+      setCheckoutError("Queued sales could not be updated on this device.");
+    } finally {
+      setQueuedSales(readOfflineSales());
+      setReplayingSales(false);
+    }
+  }
+
+  const syncOnReconnect = useEffectEvent(() => { void syncQueuedSales(); });
+
   useEffect(() => {
-    const handleOnline = async () => {
-      setIsOnline(true);
-      const raw = localStorage.getItem("pharmacy-pos:offline-queue");
-      if (!raw) return;
-      let queue: CheckoutInput[];
-      try { queue = JSON.parse(raw) as CheckoutInput[]; } catch { return; }
-      if (!queue.length) return;
-      await recordOperationalEvent({
-        eventType: "OFFLINE_QUEUE",
-        status: "ATTEMPTED",
-        reasonCode: "REPLAY_STARTED",
-        source: "pos-offline-queue",
-        details: `Replaying ${queue.length} queued sale(s).`,
-      });
-      const remaining: CheckoutInput[] = [];
-      for (const sale of queue) {
-        try {
-          await workspaceGateway.completeSale(sale);
-          await recordOperationalEvent({
-            eventType: "OFFLINE_QUEUE",
-            status: "SUCCESS",
-            reasonCode: "SALE_REPLAYED",
-            source: "pos-offline-queue",
-            idempotencyKey: sale.idempotencyKey,
-          });
-        } catch (error) {
-          remaining.push(sale);
-          await recordOperationalEvent({
-            eventType: "OFFLINE_QUEUE",
-            status: "FAILED",
-            reasonCode: error instanceof WorkspaceError ? error.code : "REPLAY_FAILED",
-            source: "pos-offline-queue",
-            idempotencyKey: sale.idempotencyKey,
-            details: error instanceof Error ? error.message : "Offline sale replay failed.",
-          });
-        }
-      }
-      if (remaining.length > 0) {
-        localStorage.setItem("pharmacy-pos:offline-queue", JSON.stringify(remaining));
-        setPendingOfflineSales(remaining.length);
-      } else {
-        localStorage.removeItem("pharmacy-pos:offline-queue");
-        setPendingOfflineSales(0);
-      }
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key === OFFLINE_SALES_KEY) setQueuedSales(readOfflineSales());
     };
-    window.addEventListener("online", handleOnline);
-    setPendingOfflineSales(() => {
-      try { return JSON.parse(localStorage.getItem("pharmacy-pos:offline-queue") ?? "[]").length; } catch { return 0; }
-    });
-    return () => window.removeEventListener("online", handleOnline);
-  }, []);
+    window.addEventListener("storage", handleStorage);
+    const syncTimer = isOnline && cashierId && branchId
+      ? window.setTimeout(() => syncOnReconnect(), 0)
+      : undefined;
+    return () => {
+      window.clearTimeout(syncTimer);
+      window.removeEventListener("storage", handleStorage);
+    };
+  }, [isOnline, cashierId, branchId]);
 
   useEffect(() => {
     let active = true;
@@ -414,6 +434,15 @@ export function PosPage() {
     return medicine ? [{ ...line, medicine, stock: stockForMedicine(batches, medicine.id) }] : [];
   });
 
+  const checkoutFromShortcut = useEffectEvent(() => {
+    if (canCheckout) void handleCheckout();
+  });
+  const suspendFromShortcut = useEffectEvent(() => suspendSale());
+  const clearFromShortcut = useEffectEvent(() => {
+    clear();
+    notify("Sale cleared.", "warn");
+  });
+
   // Keyboard shortcuts
   useEffect(() => {
     function handleShortcuts(event: KeyboardEvent) {
@@ -432,7 +461,7 @@ export function PosPage() {
       // F2 - Suspend sale
       if (event.key === "F2" && lines.length > 0) {
         event.preventDefault();
-        suspendSale();
+        suspendFromShortcut();
       }
       // F3 - Show suspended sales
       if (event.key === "F3" && suspendedSales.length > 0) {
@@ -446,14 +475,13 @@ export function PosPage() {
           "Clear the current sale? The cart, customer, and tendered cash will be discarded.",
         );
         if (confirmed) {
-          clear();
-          notify("Sale cleared.", "warn");
+          clearFromShortcut();
         }
       }
       // F9 - Complete sale (if valid)
       if (event.key === "F9" && !submitting && currentShiftId && detailedLines.length > 0) {
         event.preventDefault();
-        void handleCheckout();
+        checkoutFromShortcut();
       }
       // ? - Shortcut legend
       if (event.key === "?" || (event.shiftKey && event.key === "/")) {
@@ -487,46 +515,45 @@ export function PosPage() {
   };
   const lineGross = (line: (typeof detailedLines)[number]) =>
     multiplyMoney(effectiveLinePrice(line), line.quantity);
-  const total = addMoney(
-    ...detailedLines.map((line) => {
-      const gross = lineGross(line);
-      const discount = line.discountPercent ?? 0;
-      return discount > 0
-        ? centsToMoney(
-            Math.round(moneyToCents(gross) * (1 - discount / 100)),
-          )
-        : gross;
-    }),
-  );
-  const totalDiscount = addMoney(
-    ...detailedLines.map((line) => {
-      const discount = line.discountPercent ?? 0;
-      if (discount <= 0) return "0.00";
-      return centsToMoney(
-        Math.round(moneyToCents(lineGross(line)) * (discount / 100)),
-      );
-    }),
-  );
+  const totalCents = detailedLines.reduce((sum, line) => sum + checkoutLineCents(
+    moneyToCents(effectiveLinePrice(line)), line.quantity, line.discountPercent,
+  ), 0);
+  const total = centsToMoney(totalCents);
+  const totalDiscount = centsToMoney(detailedLines.reduce(
+    (sum, line) => sum + moneyToCents(lineGross(line)), 0,
+  ) - totalCents);
   const itemCount = detailedLines.reduce((sum, line) => sum + line.quantity, 0);
   const requiresApproval = detailedLines.some((line) => line.medicine.prescriptionRequired);
-  const validCashTendered =
-    cashTendered === "" || /^\d+(\.\d{1,2})?$/.test(cashTendered);
-  const cashCoversTotal =
-    cashTendered === "" || (validCashTendered && moneyToCents(cashTendered) >= moneyToCents(total));
-  const validCreditAmount =
-    creditAmount === "" || /^\d+(\.\d{1,2})?$/.test(creditAmount);
-  const creditAmountValid =
-    paymentMethod !== "CREDIT" ||
-    (validCreditAmount && creditAmount !== "" && moneyToCents(creditAmount) > 0 && moneyToCents(creditAmount) <= moneyToCents(total));
-  const changeDue =
-    paymentMethod === "CASH" && cashTendered && validCashTendered
-      ? centsToMoney(
-          Math.max(0, moneyToCents(cashTendered) - moneyToCents(total)),
-        )
-      : "0.00";
+  const paymentInput = { paymentMethod, mpesaMode, mpesaReference, cashTendered,
+    creditAmount, customerId: customerId ?? undefined, payments };
+  const tender = calculateCheckoutPayments(totalCents, paymentInput);
+  const stk = paymentMethod === "MPESA" && mpesaMode === "STK";
+  const usesCash = paymentMethod === "CASH" || payments.some((payment) => payment.method === "CASH");
   const validMpesaPhone = /^(?:\+?254|0)(?:7|1)\d{8}$/.test(
     mpesaPhone.replace(/[\s-]/g, ""),
   );
+  const canCheckout = !submitting && !!currentShiftId && !!cashierId && !!branchId &&
+    detailedLines.length > 0 && detailedLines.length === lines.length && tender.error === null &&
+    tender.payments.every((payment) =>
+      (payment.method !== "CASH" || registerConfig?.cashEnabled !== false) &&
+      (payment.method !== "MPESA" || registerConfig?.mpesaEnabled !== false)) &&
+    (!stk || (isOnline && paymentCapabilities?.mpesaStkConfigured && validMpesaPhone)) &&
+    (!requiresApproval || (canApprovePrescription && !!prescriptionReferenceId.trim()));
+  const cashier = cashierId && branchId ? { cashierId, branchId } : undefined;
+  const ownQueue = cashier ? queuedSales.filter((sale) => belongsToCashier(sale.origin, cashier)) : [];
+  const unassignedSales = queuedSales.filter((sale) => !sale.origin?.shiftId).length;
+  const otherQueueCount = queuedSales.length - ownQueue.length - unassignedSales;
+  const canSplit = !stk && totalCents > 1 && payments.length === 0 &&
+    (paymentMethod === "CASH" ? registerConfig?.mpesaEnabled !== false : registerConfig?.cashEnabled !== false);
+
+  function addSplitPayment() {
+    const partialCash = /^\d{1,12}(\.\d{1,2})?$/.test(cashTendered) ? moneyToCents(cashTendered) : 0;
+    const partialCredit = /^\d{1,12}(\.\d{1,2})?$/.test(creditAmount) ? moneyToCents(creditAmount) : 0;
+    const primary = paymentMethod === "CASH" ? partialCash : paymentMethod === "CREDIT" ? partialCredit : 0;
+    const secondary = primary > 0 && primary < totalCents ? totalCents - primary : Math.floor(totalCents / 2);
+    addPayment(paymentMethod === "CASH" ? "MPESA" : "CASH", centsToMoney(secondary));
+    if (paymentMethod === "CREDIT" && !partialCredit) setCreditAmount(centsToMoney(totalCents - secondary));
+  }
   // The backend enforces the configured sale.max_discount_percent; the till
   // caps input at the common default so cashiers get instant feedback.
   const maxDiscountPercent = 20;
@@ -686,77 +713,48 @@ export function PosPage() {
   }, [addItem, lines, medicines, registerConfig?.scannerMode]);
 
   async function handleCheckout() {
+    if (!canCheckout || !currentShiftId || !cashierId || !branchId || tender.error !== null || checkoutInFlight.current) return;
+    checkoutInFlight.current = true;
     setCheckoutError(null);
     setSubmitting(true);
     try {
-      if (!isOnline) {
-        if (paymentMethod === "MPESA" && mpesaMode === "STK") {
-          throw new WorkspaceError(
-            "OFFLINE_STK_UNAVAILABLE",
-            "M-Pesa STK cannot be queued while offline. Use cash, credit, or manual M-Pesa reference.",
-          );
-        }
-        const offlineSale: CheckoutInput = {
-          idempotencyKey: prepareCheckoutKey(),
-          customerId: customerId ?? undefined,
-          items: detailedLines.map(({ lineId, medicineId, quantity, discountPercent, sellingUnitId, unitConversion }) => ({
-            lineId, medicineId, quantity,
-            discountPercent: discountPercent ?? 0,
-            sellingUnitId: sellingUnitId || undefined,
-            unitConversion: unitConversion ?? 1,
-          })),
-          paymentMethod,
-          mpesaMode,
-          mpesaPhone,
-          mpesaReference,
-          pharmacistApproved: canApprovePrescription,
-          cashTendered: cashTendered || total,
-          prescriptionReferenceId: requiresApproval ? prescriptionReferenceId.trim() : undefined,
-          creditAmount: paymentMethod === "CREDIT" ? creditAmount || total : undefined,
-        };
-        const raw = localStorage.getItem("pharmacy-pos:offline-queue") ?? "[]";
-        const queue = JSON.parse(raw);
-        queue.push(offlineSale);
-        localStorage.setItem("pharmacy-pos:offline-queue", JSON.stringify(queue));
-        setPendingOfflineSales(queue.length);
+      const input: CheckoutInput & { origin: NonNullable<CheckoutInput["origin"]> } = {
+        ...paymentInput,
+        idempotencyKey: prepareCheckoutKey(),
+        origin: { cashierId, branchId, shiftId: currentShiftId },
+        items: detailedLines.map((line) => ({
+          lineId: line.lineId,
+          medicineId: line.medicineId,
+          quantity: line.quantity,
+          discountPercent: line.discountPercent ?? 0,
+          sellingUnitId: line.sellingUnitId || line.medicine.unitId || undefined,
+          unitConversion: line.unitConversion ?? 1,
+          expectedUnitPrice: effectiveLinePrice(line),
+        })),
+        mpesaPhone,
+        pharmacistApproved: canApprovePrescription,
+        cashTendered: tender.cashTendered ?? undefined,
+        prescriptionReferenceId: requiresApproval ? prescriptionReferenceId.trim() : undefined,
+      };
+      if (!navigator.onLine) {
+        if (stk) throw new WorkspaceError("OFFLINE_STK_UNAVAILABLE", "STK Push needs a connection.");
+        await queueOfflineSale(input);
+        setQueuedSales(readOfflineSales());
         void recordOperationalEvent({
           eventType: "OFFLINE_QUEUE",
           status: "PENDING",
           reasonCode: "SALE_QUEUED",
           source: "pos-offline-queue",
-          idempotencyKey: offlineSale.idempotencyKey,
-          details: `Pending offline sales: ${queue.length}`,
+          idempotencyKey: input.idempotencyKey,
+          details: `Original shift: ${input.origin.shiftId}`,
         });
         clear();
-        setCheckoutError("You're offline — sale queued and will sync when connected.");
         setSubmitting(false);
         return;
       }
-      const saleId = await workspaceGateway.completeSale({
-        idempotencyKey: prepareCheckoutKey(),
-        customerId: customerId ?? undefined,
-        items: detailedLines.map(({ lineId, medicineId, quantity, discountPercent, sellingUnitId, unitConversion }) => ({
-          lineId,
-          medicineId,
-          quantity,
-          discountPercent: discountPercent ?? 0,
-          sellingUnitId: sellingUnitId || undefined,
-          unitConversion: unitConversion ?? 1,
-        })),
-        paymentMethod,
-        mpesaMode,
-        mpesaPhone,
-        mpesaReference,
-        pharmacistApproved: canApprovePrescription,
-        cashTendered: cashTendered || total,
-        prescriptionReferenceId: requiresApproval
-          ? prescriptionReferenceId.trim()
-          : undefined,
-        creditAmount: paymentMethod === "CREDIT" ? creditAmount || total : undefined,
-        payments: payments.length > 0 ? payments : undefined,
-      });
+      const saleId = await workspaceGateway.completeSale(input);
       if (
-        paymentMethod === "CASH" &&
+        tender.cashCents > 0 &&
         registerConfig?.openDrawerOnCashSale
       ) {
         void terminalGateway.getHardwareConfig().then((bridge) =>
@@ -778,14 +776,39 @@ export function PosPage() {
         getWorkspaceErrorMessage(error, "Checkout could not be completed."),
       );
       setSubmitting(false);
+    } finally {
+      checkoutInFlight.current = false;
     }
   }
 
   return (
     <div className="grid min-h-[calc(100vh-6.25rem)] content-start xl:grid-cols-[minmax(0,1fr)_430px]">
-      {!isOnline && (
-        <div className="col-span-full rounded-md bg-[var(--danger-soft)] px-4 py-2.5 text-sm text-[var(--danger)] flex items-center justify-between">
-          <span><strong>Offline mode</strong> — sales are queued and will sync automatically when you reconnect. Pending: {pendingOfflineSales}</span>
+      {(!isOnline || queuedSales.length > 0) && (
+        <div className="col-span-full flex flex-wrap items-center gap-x-4 gap-y-2 bg-[var(--warning-soft)] px-4 py-2.5 text-sm text-[var(--warning)]" role="status">
+          {!isOnline && <span>Offline. Sales will be queued for this shift.</span>}
+          {ownQueue.length > 0 && (
+            <button type="button" className="font-semibold underline" onClick={() => setShowQueuedSales((shown) => !shown)} aria-expanded={showQueuedSales}>
+              {ownQueue.length} queued {ownQueue.length === 1 ? "sale" : "sales"}
+            </button>
+          )}
+          {unassignedSales > 0 && <span>{unassignedSales} older queued sales have no shift information. Send them for manual reconciliation.</span>}
+          {otherQueueCount > 0 && <span>{otherQueueCount} queued sales belong to another cashier or branch.</span>}
+          {isOnline && ownQueue.length > 0 && (
+            <button type="button" disabled={replayingSales} className="font-semibold underline disabled:opacity-50" onClick={() => void syncQueuedSales()}>
+              {replayingSales ? "Syncing..." : "Retry sync"}
+            </button>
+          )}
+          {showQueuedSales && ownQueue.length > 0 && (
+            <ul className="w-full space-y-2">
+              {ownQueue.map((sale) => (
+                <li key={sale.idempotencyKey} className="break-words">
+                  {sale.queuedAt && <time dateTime={sale.queuedAt}>{new Date(sale.queuedAt).toLocaleString("en-KE")}</time>}
+                  {" · "}Shift {sale.origin?.shiftId} · Sale {sale.idempotencyKey}
+                  {" · "}{sale.replayError || "Waiting to sync"}
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       )}
       {/* Shift summary bar */}
@@ -997,7 +1020,7 @@ export function PosPage() {
         ) : <div className="mt-16 flex flex-col items-center text-center"><PackageSearch aria-hidden="true" className="text-[var(--text-subtle)]" size={32} /><p className="mt-3 text-sm font-semibold">No products found</p><p className="mt-1 text-xs text-[var(--text-muted)]">Adjust the search or category.</p></div>}
       </section>
 
-      <aside className={cn("min-h-[620px] flex-col bg-white xl:sticky xl:top-[6.25rem] xl:flex xl:h-[calc(100vh-6.25rem)]", mobileView === "cart" ? "flex" : "hidden")}>
+      <aside className={cn("min-h-[620px] flex-col bg-white xl:sticky xl:top-[6.25rem] xl:flex xl:min-h-0 xl:h-[calc(100vh-6.25rem)] xl:overflow-y-auto", mobileView === "cart" ? "flex" : "hidden")}>
         <div className="border-b border-[var(--border)] px-4 py-4 sm:px-5">
           <div className="flex items-center justify-between">
             <h2 className="text-base font-semibold">Current sale</h2>
@@ -1029,7 +1052,7 @@ export function PosPage() {
             </div>
           </div>
         </div>
-        <div className="min-h-48 flex-1 overflow-y-auto">
+        <div className="min-h-48 flex-1 overflow-y-auto xl:shrink-0">
           {detailedLines.length ? (
             <div className="divide-y divide-[var(--border)]">
               {detailedLines.map(({ medicine, quantity, stock, discountPercent, lineId, sellingUnitId, unitConversion }) => {
@@ -1045,7 +1068,7 @@ export function PosPage() {
                         <p className="truncate text-sm font-semibold">{displayName}</p>
                         <p className="mt-0.5 text-xs text-[var(--text-muted)]">{formatKes(effPrice)} each · {stock} available</p>
                       </div>
-                      <p className="shrink-0 text-sm font-semibold">{formatKes(centsToMoney(Math.round(moneyToCents(multiplyMoney(effPrice, quantity)) * (1 - (discountPercent ?? 0) * 0.01))))}</p>
+                      <p className="shrink-0 text-sm font-semibold">{formatKes(centsToMoney(checkoutLineCents(moneyToCents(effPrice), quantity, discountPercent)))}</p>
                     </div>
                     <div className="mt-3 flex items-center justify-between">
                       {availUnits.length > 1 ? (
@@ -1055,11 +1078,11 @@ export function PosPage() {
                           value={sellingUnitId ?? medicine.unitId}
                           onChange={(e) => {
                             const unit = availUnits.find((u) => u.id === e.target.value);
-                            if (unit) setLineUnit(medicine.id, unit.id, (unit as any).cumulativeFactor ?? unit.conversionFactor ?? 1, multiplyMoney(medicine.sellingPrice, (unit as any).cumulativeFactor ?? unit.conversionFactor ?? 1));
+                            if (unit) setLineUnit(medicine.id, unit.id, unit.cumulativeFactor, multiplyMoney(medicine.sellingPrice, unit.cumulativeFactor));
                           }}
                         >
                           {availUnits.map((u) => (
-                            <option key={u.id} value={u.id}>{u.name}{(u as any).cumulativeFactor > 1 ? ` (${(u as any).cumulativeFactor}x)` : ""}</option>
+                            <option key={u.id} value={u.id}>{u.name}{u.cumulativeFactor > 1 ? ` (${u.cumulativeFactor}x)` : ""}</option>
                           ))}
                         </select>
                       ) : null}
@@ -1134,7 +1157,7 @@ export function PosPage() {
           )}
         </div>
 
-        <div className="border-t border-[var(--border)] p-4 sm:p-5">
+        <div className="shrink-0 border-t border-[var(--border)] p-4 sm:p-5">
           {assignedTerminalName ? (
             <div className="mb-4 rounded-md border border-[var(--success)]/30 bg-[var(--success-soft)] p-3 text-sm text-[var(--success)]">
               This device is now assigned to <strong>{assignedTerminalName}</strong>.
@@ -1218,7 +1241,7 @@ export function PosPage() {
                   type="button"
                   role="radio"
                   aria-checked={mpesaMode === "STK"}
-                  disabled={!paymentCapabilities?.mpesaStkConfigured}
+                  disabled={!paymentCapabilities?.mpesaStkConfigured || payments.length > 0}
                   title={paymentCapabilities?.mpesaStkConfigured ? undefined : "Configure Daraja credentials to enable STK Push"}
                   onClick={() => setMpesaMode("STK")}
                   className={cn(
@@ -1259,34 +1282,50 @@ export function PosPage() {
               )}
             </div>
           ) : null}
-          {paymentMethod === "CASH" ? <label className="mt-3 block"><span className="mb-1.5 block text-xs font-semibold">Cash tendered</span><Input inputMode="decimal" placeholder={total} value={cashTendered} onChange={(event) => setCashTendered(event.target.value.replace(/[^\d.]/g, ""))} />{cashTendered && validCashTendered && cashCoversTotal ? <span className="mt-1.5 block text-xs text-[var(--text-muted)]">Change due: {formatKes(changeDue)}</span> : null}</label> : null}
-          {paymentMethod === "CREDIT" ? <label className="mt-3 block"><span className="mb-1.5 block text-xs font-semibold">Credit amount (max {formatKes(total)})</span><Input inputMode="decimal" placeholder={total} value={creditAmount} onChange={(event) => setCreditAmount(event.target.value.replace(/[^\d.]/g, ""))} />{creditAmount && validCreditAmount ? <span className="mt-1.5 block text-xs text-[var(--text-muted)]">Amount owed: {formatKes(centsToMoney(moneyToCents(total) - moneyToCents(creditAmount || "0")))}</span> : null}</label> : null}
+          {usesCash && (
+            <label className="mt-3 block">
+              <span className="mb-1.5 block text-xs font-semibold">Cash tendered</span>
+              <Input inputMode="decimal" placeholder={centsToMoney(tender.cashCents ?? totalCents)} value={cashTendered} onChange={(event) => setCashTendered(event.target.value.replace(/[^\d.]/g, ""))} />
+              {tender.error === null && cashTendered && (
+                <span className="mt-1.5 block text-xs text-[var(--text-muted)]">Change due: {formatKes(tender.changeDue)}</span>
+              )}
+            </label>
+          )}
+          {paymentMethod === "CREDIT" && (
+            <label className="mt-3 block">
+              <span className="mb-1.5 block text-xs font-semibold">Amount on credit</span>
+              <Input inputMode="decimal" placeholder={total} value={creditAmount} onChange={(event) => setCreditAmount(event.target.value.replace(/[^\d.]/g, ""))} />
+            </label>
+          )}
           {/* Split payment section */}
           {payments.length > 0 ? (
             <div className="mt-3 space-y-2">
               <p className="text-xs font-semibold text-[var(--text-muted)]">Additional payments</p>
               {payments.map((entry) => (
-                <div key={entry.id} className="flex items-center gap-2 rounded-md border border-[var(--border)] px-3 py-2 text-sm">
-                  <span className="font-medium">{entry.method === "CASH" ? "Cash" : entry.method === "CREDIT" ? "Credit" : "M-Pesa"}</span>
-                  <span className="text-[var(--text-muted)]">{formatKes(entry.amount)}</span>
-                  {entry.reference ? <span className="text-xs text-[var(--text-muted)]">({entry.reference})</span> : null}
-                  <button type="button" onClick={() => removePayment(entry.id)} className="ml-auto text-[var(--danger)] hover:underline text-xs">Remove</button>
+                <div key={entry.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-2 rounded-md border border-[var(--border)] px-3 py-2 text-sm">
+                  <label>
+                    <span className="mb-1 block text-xs font-semibold">{entry.method === "CASH" ? "Cash amount" : entry.method === "CREDIT" ? "Credit amount" : "M-Pesa amount"}</span>
+                    <Input inputMode="decimal" value={entry.amount} onChange={(event) => updatePayment(entry.id, { amount: event.target.value.replace(/[^\d.]/g, "") })} />
+                  </label>
+                  <button type="button" onClick={() => removePayment(entry.id)} className="self-center text-xs text-[var(--danger)] hover:underline">Remove</button>
+                  {entry.method === "MPESA" && (
+                    <label className="col-span-full">
+                      <span className="mb-1 block text-xs font-semibold">Split M-Pesa reference</span>
+                      <Input autoCapitalize="characters" maxLength={100} value={entry.reference ?? ""} onChange={(event) => updatePayment(entry.id, { reference: event.target.value.toUpperCase() })} />
+                    </label>
+                  )}
                 </div>
               ))}
             </div>
           ) : null}
-          <button
-            type="button"
-            onClick={() => {
-              const remaining = centsToMoney(Math.max(0, moneyToCents(total) - moneyToCents(cashTendered || "0") - moneyToCents(creditAmount || "0") - payments.reduce((sum, p) => sum + moneyToCents(p.amount), 0)));
-              if (moneyToCents(remaining) > 0) {
-                addPayment(paymentMethod === "CASH" ? "MPESA" : "CASH", remaining);
-              }
-            }}
-            className="mt-2 text-xs text-[var(--brand)] hover:underline"
-          >
-            + Split payment
-          </button>
+          {canSplit && <button type="button" onClick={addSplitPayment} className="mt-2 text-xs text-[var(--brand)] hover:underline">+ Split payment</button>}
+          {payments.length > 0 && tender.error === null && (
+            <p className="mt-2 text-xs text-[var(--text-muted)]">
+              {tender.payments.map((payment) =>
+                `${payment.method === "MPESA" ? "M-Pesa" : payment.method === "CASH" ? "Cash" : "Credit"} ${formatKes(payment.amount)}`,
+              ).join(" + ")}
+            </p>
+          )}
           {requiresApproval && canApprovePrescription ? <label className="mt-3 block rounded-md bg-[var(--accent-soft)] p-3 text-sm"><span className="mb-1.5 flex items-center gap-1.5 font-semibold"><ShieldCheck aria-hidden="true" size={16} /> Prescription</span><Select value={prescriptionReferenceId} onChange={(event) => setPrescriptionReferenceId(event.target.value)}><option value="">Select an active prescription</option>{prescriptionReferenceId && !prescriptions.some((item) => item.id === prescriptionReferenceId) ? <option value={prescriptionReferenceId}>Selected prescription</option> : null}{prescriptions.map((prescription) => <option key={prescription.id} value={prescription.id}>{prescription.prescriptionNumber} - {prescription.customerName}</option>)}</Select></label> : null}
           {requiresApproval && !canApprovePrescription ? <div className="mt-3 flex items-start gap-2.5 rounded-md bg-[var(--warning-soft)] p-3 text-sm text-[var(--warning)]"><ShieldCheck aria-hidden="true" className="mt-0.5 shrink-0" size={16} /><span><span className="block font-semibold">Pharmacist approval required</span><span className="mt-0.5 block text-xs">A staff member with prescription approval permission must complete this sale.</span></span></div> : null}
           {drugInteractions.length > 0 ? (
@@ -1312,13 +1351,17 @@ export function PosPage() {
             </div>
           ) : null}
           {/* Sticky total + CTA so checkout is always reachable, especially on mobile */}
-          <div className="sticky bottom-0 z-10 -mx-4 mt-3 bg-white px-4 pb-4 pt-3 sm:-mx-5 sm:px-5 sm:pb-5 xl:static xl:mx-0 xl:bg-transparent xl:px-0 xl:pb-0">
+          <div className="sticky bottom-0 z-10 -mx-4 mt-3 bg-white px-4 pb-4 pt-3 sm:-mx-5 sm:px-5 sm:pb-5 xl:mx-0 xl:px-0 xl:pb-0">
             <div className="mb-3 flex items-center justify-between">
               <span className="text-sm text-[var(--text-muted)]">Total due</span>
               <span className="text-2xl font-semibold">{formatKes(total)}</span>
             </div>
-            <FormError message={checkoutError} />
-            <PrimaryButton type="button" onClick={() => void handleCheckout()} disabled={submitting || !currentShiftId || detailedLines.length === 0 || (paymentMethod === "MPESA" && (mpesaMode === "STK" ? !paymentCapabilities?.mpesaStkConfigured || !validMpesaPhone : !mpesaReference.trim())) || (paymentMethod === "CASH" && (!validCashTendered || !cashCoversTotal)) || (paymentMethod === "CREDIT" && !creditAmountValid) || (requiresApproval && (!canApprovePrescription || !prescriptionReferenceId.trim()))} className="h-12 w-full text-base">{submitting ? paymentMethod === "MPESA" && mpesaMode === "STK" ? "Waiting for M-Pesa..." : "Completing sale..." : paymentMethod === "MPESA" && mpesaMode === "STK" ? `Send STK Push - ${formatKes(total)}` : `Complete sale - ${formatKes(total)}`}</PrimaryButton>
+            <FormError message={checkoutError ?? (detailedLines.length > 0 ? tender.error : null)} />
+            <PrimaryButton type="button" onClick={() => void handleCheckout()} disabled={!canCheckout} className="h-12 w-full text-base">
+              {submitting ? (stk ? "Waiting for M-Pesa..." : "Completing sale...")
+                : stk ? `Send STK Push - ${formatKes(total)}`
+                : isOnline ? `Complete sale - ${formatKes(total)}` : `Queue sale - ${formatKes(total)}`}
+            </PrimaryButton>
           </div>
         </div>
       </aside>

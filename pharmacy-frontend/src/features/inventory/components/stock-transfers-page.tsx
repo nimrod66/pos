@@ -149,8 +149,11 @@ export function StockTransfersPage() {
 
   useEffect(() => {
     if (!canRead) return;
-    void loadTransfers();
-    void loadBranches();
+    const timer = window.setTimeout(() => {
+      void loadTransfers();
+      void loadBranches();
+    }, 0);
+    return () => window.clearTimeout(timer);
   }, [canRead]);
 
   function openCreate() {

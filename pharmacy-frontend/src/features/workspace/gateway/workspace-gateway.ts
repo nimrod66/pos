@@ -3,6 +3,7 @@
 import { useSyncExternalStore } from "react";
 
 import { useAuthStore } from "@/features/auth/store/auth-store";
+import { belongsToCashier } from "@/features/pos/store/offline-sales";
 import type { WorkspaceSeed } from "@/features/workspace/data/seed-workspace";
 import {
   useWorkspaceStore,
@@ -172,9 +173,16 @@ class PreviewWorkspaceGateway implements WorkspaceGateway {
   }
 
   async completeSale(input: CheckoutInput) {
+    const actor = previewActor();
+    if (input.origin && !belongsToCashier(input.origin, {
+      cashierId: actor.id,
+      branchId: actor.activeBranch.id,
+    })) {
+      throw new WorkspaceError("CHECKOUT_ORIGIN_MISMATCH", "This sale belongs to another cashier or branch.");
+    }
     return useWorkspaceStore.getState().completeSale({
       ...input,
-      cashierName: previewActor().displayName,
+      cashierName: actor.displayName,
     });
   }
 

@@ -113,7 +113,9 @@ export function CustomerCreditPage({
   }, [customerId]);
 
   useEffect(() => {
-    if (canRead) void load();
+    if (!canRead) return;
+    const timer = window.setTimeout(() => void load(), 0);
+    return () => window.clearTimeout(timer);
   }, [canRead, load]);
 
   async function handleRecordPayment() {

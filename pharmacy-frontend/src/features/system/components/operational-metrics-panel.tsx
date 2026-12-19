@@ -64,7 +64,8 @@ export function OperationalMetricsPanel() {
   }
 
   useEffect(() => {
-    void load();
+    const timer = window.setTimeout(() => void load(), 0);
+    return () => window.clearTimeout(timer);
   }, []);
 
   const checkoutRate = summary?.checkout?.successRatePercent;

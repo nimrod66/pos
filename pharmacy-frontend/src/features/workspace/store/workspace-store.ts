@@ -13,6 +13,7 @@ import {
   multiplyMoney,
 } from "@/features/workspace/lib/money";
 import { availableBatches } from "@/features/workspace/lib/workspace-helpers";
+import { calculateCheckoutPayments, checkoutLineCents } from "@/features/workspace/lib/checkout-payments";
 import type {
   CheckoutInput,
   MedicineInput,
@@ -513,13 +514,12 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           return completedSaleId;
         }
         const shift = state.shifts.find(
-          (candidate) => candidate.id === state.currentShiftId,
+          (candidate) => candidate.id === (input.origin?.shiftId ?? state.currentShiftId),
         );
         if (!shift || shift.status !== "OPEN") {
-          throw new WorkspaceError(
-            "SHIFT_NOT_OPEN",
-            "Open a cashier shift before checkout.",
-          );
+          throw new WorkspaceError("SHIFT_NOT_OPEN", input.origin
+            ? "The original shift is closed. Reconcile the queued sale with your manager."
+            : "Open a cashier shift before checkout.");
         }
         if (input.items.length === 0) {
           throw new WorkspaceError("EMPTY_CART", "Add at least one item.");
@@ -596,11 +596,14 @@ export const useWorkspaceStore = create<WorkspaceState>()(
             );
           }
 
-          const lineTotal = multiplyMoney(
-            medicine.sellingPrice,
-            requestedItem.quantity,
+          const unitPrice = multiplyMoney(medicine.sellingPrice, requestedItem.unitConversion ?? 1);
+          if (requestedItem.expectedUnitPrice !== undefined &&
+              moneyToCents(requestedItem.expectedUnitPrice) !== moneyToCents(unitPrice)) {
+            throw new WorkspaceError("PRICE_CHANGED", `The selling price of ${medicine.brandName} has changed.`);
+          }
+          const lineCents = checkoutLineCents(
+            moneyToCents(unitPrice), requestedItem.quantity, requestedItem.discountPercent,
           );
-          const lineCents = moneyToCents(lineTotal);
           const lineTax =
             medicine.taxCategory === "VAT_16"
               ? Math.round((lineCents * 16) / 116)
@@ -613,13 +616,15 @@ export const useWorkspaceStore = create<WorkspaceState>()(
             medicineName: medicine.brandName,
             quantity: requestedItem.quantity,
             returnedQuantity: 0,
-            unitPrice: medicine.sellingPrice,
-            lineTotal,
+            unitPrice,
+            lineTotal: centsToMoney(lineCents),
             allocations,
           });
         }
 
         const total = centsToMoney(totalCents);
+        const tender = calculateCheckoutPayments(totalCents, input);
+        if (tender.error !== null) throw new WorkspaceError("INVALID_PAYMENT", tender.error);
         const saleId = id("sale");
         const sale: Sale = {
           id: saleId,
@@ -629,47 +634,21 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           cashierName: input.cashierName,
           status: "COMPLETED",
           items: saleItems,
-          payments: [
-            {
-              method: input.paymentMethod,
-              amount: total,
-              reference:
-                input.paymentMethod === "MPESA"
-                  ? input.mpesaReference.trim().toUpperCase()
-                  : null,
-            },
-            ...(input.payments ?? []).map((p) => ({
-              method: p.method,
-              amount: Number(p.amount).toFixed(2),
-              reference: p.reference || null,
-            })),
-          ],
+          payments: tender.payments,
           subtotal: centsToMoney(totalCents - taxCents),
           taxTotal: centsToMoney(taxCents),
           total,
           refundTotal: "0.00",
-          cashTendered:
-            input.paymentMethod === "CASH"
-              ? input.cashTendered ?? total
-              : null,
-          changeDue:
-            input.paymentMethod === "CASH" && input.cashTendered
-              ? centsToMoney(
-                  Math.max(0, moneyToCents(input.cashTendered) - totalCents),
-                )
-              : "0.00",
+          cashTendered: tender.cashTendered,
+          changeDue: tender.changeDue,
+          amountOwed: addMoney(...tender.payments.filter((p) => p.method === "CREDIT").map((p) => p.amount)),
           idempotencyKey: input.idempotencyKey,
         };
         const updatedShift = {
           ...shift,
-          cashSales:
-            input.paymentMethod === "CASH"
-              ? addMoney(shift.cashSales, total)
-              : shift.cashSales,
-          mpesaSales:
-            input.paymentMethod === "MPESA"
-              ? addMoney(shift.mpesaSales, total)
-              : shift.mpesaSales,
+          cashSales: addMoney(shift.cashSales, centsToMoney(tender.cashCents)),
+          mpesaSales: addMoney(shift.mpesaSales, ...tender.payments
+            .filter((payment) => payment.method === "MPESA").map((payment) => payment.amount)),
         };
         updatedShift.expectedCash = expectedCash(updatedShift);
 

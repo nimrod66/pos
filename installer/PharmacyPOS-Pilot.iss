@@ -1,5 +1,5 @@
 #define MyAppName "Pharmacy POS Pilot"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.2.1"
 #define MyAppPublisher "Pharmacy POS"
 #define MyAppExeName "PharmacyPOS-Pilot-Setup.exe"
 

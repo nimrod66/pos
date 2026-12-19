@@ -208,6 +208,7 @@ export interface BackendSale {
   total: number;
   refundTotal: number;
   paidTotal: number;
+  amountOwed?: number | null;
   cashTendered: number | null;
   changeDue: number | null;
   shiftId: string;

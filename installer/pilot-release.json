@@ -1,6 +1,6 @@
 {
-  "version": "0.2.0",
-  "tag": "v0.2.0-pilot",
+  "version": "0.2.1",
+  "tag": "v0.2.1-pilot",
   "installerAsset": "PharmacyPOS-Pilot-Setup.exe",
   "checksumAsset": "PharmacyPOS-Pilot-Setup.exe.sha256"
 }

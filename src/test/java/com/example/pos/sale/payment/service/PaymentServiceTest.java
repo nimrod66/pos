@@ -9,6 +9,7 @@ import com.example.pos.operations.service.OperationalMetricsService;
 import com.example.pos.payment.gateway.PaymentGateway;
 import com.example.pos.payment.gateway.PaymentGatewayResponse;
 import com.example.pos.sync.config.TerminalConfig;
+import com.example.pos.sync.event.EventType;
 import com.example.pos.sync.service.SyncService;
 import com.example.pos.security.auth.AuthenticatedUserContext;
 import org.junit.jupiter.api.Test;
@@ -18,11 +19,11 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
-import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -108,6 +109,7 @@ class PaymentServiceTest {
 
         Sales sale = Sales.builder().build();
         sale.setTotal(new BigDecimal("100.00"));
+        ReflectionTestUtils.setField(sale, "id", UUID.randomUUID());
 
         Payment payment = Payment.builder().build();
         payment.setAmount(new BigDecimal("100.00"));
@@ -115,24 +117,13 @@ class PaymentServiceTest {
         payment.setSales(sale);
         payment.setTransactionReference("MREF-001");
         payment.setMerchantRequestId("MREF-001");
+        UUID paymentId = UUID.randomUUID();
+        ReflectionTestUtils.setField(payment, "id", paymentId);
 
         when(paymentRepository.findByMerchantRequestId("MREF-001"))
                 .thenReturn(Optional.of(payment));
-        lenient().when(paymentRepository.findBySalesId(any())).thenReturn(List.of(payment));
-        lenient().when(paymentRepository.save(any(Payment.class))).thenAnswer(inv -> {
-            Payment p = inv.getArgument(0);
-            if (p.getId() == null) {
-                try {
-                    var idField = com.example.pos.common.BaseEntity.class.getDeclaredField("id");
-                    idField.setAccessible(true);
-                    idField.set(p, java.util.UUID.fromString(
-                            "99999999-9999-9999-9999-999999999999"));
-                } catch (Exception ignored) {}
-            }
-            return p;
-        });
-        lenient().when(paymentRepository.saveAndFlush(any(Payment.class)))
-                .thenAnswer(invocation -> paymentRepository.save(invocation.getArgument(0)));
+        when(paymentRepository.findForUpdateById(paymentId)).thenReturn(Optional.of(payment));
+        when(paymentRepository.saveAndFlush(payment)).thenReturn(payment);
 
         Map<String, Object> callback = Map.of(
                 "Body", Map.of(
@@ -147,9 +138,9 @@ class PaymentServiceTest {
 
         paymentService.handleMpesaCallback(callback);
 
-        assert payment.getPaymentStatus().equals("COMPLETED");
-        verify(syncService, times(1)).writeOutboxEvent(
-                any(), eq("PAYMENT"), any(), any());
+        assertEquals("COMPLETED", payment.getPaymentStatus());
+        verify(syncService).writeOutboxEvent(eq(EventType.PAYMENT_RECEIVED),
+                eq("PAYMENT"), eq(paymentId.toString()), anyString());
         verify(saleService).finalizeOnlinePayment(sale.getId());
     }
 
@@ -160,6 +151,7 @@ class PaymentServiceTest {
 
         Sales sale = Sales.builder().build();
         sale.setTotal(new BigDecimal("50.00"));
+        ReflectionTestUtils.setField(sale, "id", UUID.randomUUID());
 
         Payment payment = Payment.builder().build();
         payment.setAmount(new BigDecimal("50.00"));
@@ -167,9 +159,12 @@ class PaymentServiceTest {
         payment.setSales(sale);
         payment.setTransactionReference("MREF-002");
         payment.setMerchantRequestId("MREF-002");
+        UUID paymentId = UUID.randomUUID();
+        ReflectionTestUtils.setField(payment, "id", paymentId);
 
         when(paymentRepository.findByMerchantRequestId("MREF-002"))
                 .thenReturn(Optional.of(payment));
+        when(paymentRepository.findForUpdateById(paymentId)).thenReturn(Optional.of(payment));
 
         Map<String, Object> callback = Map.of(
                 "Body", Map.of(
@@ -184,7 +179,7 @@ class PaymentServiceTest {
 
         paymentService.handleMpesaCallback(callback);
 
-        assert payment.getPaymentStatus().equals("CANCELLED");
+        assertEquals("CANCELLED", payment.getPaymentStatus());
         verify(saleService).failOnlinePayment(sale.getId());
     }
 
@@ -197,9 +192,12 @@ class PaymentServiceTest {
         payment.setPaymentStatus("COMPLETED");
         payment.setTransactionReference("MREF-003");
         payment.setMerchantRequestId("MREF-003");
+        UUID paymentId = UUID.randomUUID();
+        ReflectionTestUtils.setField(payment, "id", paymentId);
 
         when(paymentRepository.findByMerchantRequestId("MREF-003"))
                 .thenReturn(Optional.of(payment));
+        when(paymentRepository.findForUpdateById(paymentId)).thenReturn(Optional.of(payment));
 
         Map<String, Object> callback = Map.of(
                 "Body", Map.of(
@@ -215,5 +213,7 @@ class PaymentServiceTest {
         paymentService.handleMpesaCallback(callback);
 
         verify(syncService, never()).writeOutboxEvent(any(), any(), any(), any());
+        verify(paymentRepository, never()).saveAndFlush(any());
+        verifyNoInteractions(saleService);
     }
 }

@@ -6,7 +6,10 @@ import {
   type TenantRole,
 } from "@/features/auth/access-control";
 import { useAuthStore } from "@/features/auth/store/auth-store";
+import { belongsToCashier } from "@/features/pos/store/offline-sales";
 import { createEmptyWorkspace } from "@/features/workspace/data/seed-workspace";
+import { calculateCheckoutPayments, checkoutLineCents } from "@/features/workspace/lib/checkout-payments";
+import { moneyToCents } from "@/features/workspace/lib/money";
 import type { WorkspaceGateway } from "@/features/workspace/gateway/workspace-gateway";
 import type {
   BackendBatch,
@@ -64,7 +67,7 @@ import type {
   SupplierInput,
   TaxCategory,
 } from "@/features/workspace/types";
-import { apiRequest } from "@/lib/api-client";
+import { ApiClientError, apiRequest } from "@/lib/api-client";
 
 type ApiPath = `/${string}`;
 
@@ -127,6 +130,7 @@ function saleStatus(status: string): Sale["status"] {
 }
 
 function paymentMethod(method: string): PaymentMethod {
+  if (method.toUpperCase() === "CREDIT") return "CREDIT";
   return method.toUpperCase().includes("MPESA") || method.toUpperCase().includes("M_PESA")
     ? "MPESA"
     : "CASH";
@@ -234,12 +238,22 @@ export class LiveWorkspaceGateway implements WorkspaceGateway {
 
   async completeSale(input: CheckoutInput) {
     const state = useWorkspaceStore.getState();
-    if (!state.currentShiftId) {
+    if (input.origin) {
+      const { user } = this.requireSession();
+      if (!belongsToCashier(input.origin, {
+        cashierId: user.id,
+        branchId: user.activeBranch.id,
+      })) {
+        throw new WorkspaceError("CHECKOUT_ORIGIN_MISMATCH", "This sale belongs to another cashier or branch.");
+      }
+    }
+    const shiftId = input.origin?.shiftId ?? state.currentShiftId;
+    if (!shiftId) {
       throw new WorkspaceError("SHIFT_NOT_OPEN", "Open a shift before checkout.");
     }
     const lines = input.items.map((line) => {
       const medicine = state.medicines.find((candidate) => candidate.id === line.medicineId);
-      if (!medicine) {
+      if (!medicine && line.expectedUnitPrice === undefined) {
         throw new WorkspaceError("RESOURCE_NOT_FOUND", "A cart medicine is no longer available.");
       }
       if (!line.lineId) {
@@ -247,68 +261,51 @@ export class LiveWorkspaceGateway implements WorkspaceGateway {
       }
       const discountPercent = line.discountPercent ?? 0;
       const conversion = line.unitConversion ?? 1;
-      const effectivePrice = Number(medicine.sellingPrice) * conversion;
+      const unitPriceCents = line.expectedUnitPrice === undefined
+        ? Math.round(moneyToCents(medicine!.sellingPrice) * conversion)
+        : moneyToCents(line.expectedUnitPrice);
       return {
-        expectedUnitPrice: effectivePrice,
+        expectedUnitPrice: unitPriceCents / 100,
         lineId: line.lineId,
         medicineId: line.medicineId,
         quantity: line.quantity,
         requestedBatchId: null,
-        sellingUnitId: line.sellingUnitId || medicine.unitId || null,
+        sellingUnitId: line.sellingUnitId || medicine?.unitId || null,
         discountPercent,
       };
     });
-    const total = lines.reduce(
-      (sum, line) =>
-        sum + line.expectedUnitPrice * line.quantity * (1 - (line.discountPercent ?? 0) / 100),
-      0,
-    );
-    const method = input.paymentMethod === "MPESA"
-      ? input.mpesaMode === "STK" ? "M_PESA" : "MPESA_MANUAL"
-      : input.paymentMethod === "CREDIT" ? "CREDIT" : "CASH";
-
-    const paymentAmount = input.paymentMethod === "CREDIT"
-      ? Number(input.creditAmount ?? total.toFixed(2))
-      : total;
-
-    // Build payments array: primary payment + any split payments
-    const paymentsList: Array<{ amount: number; method: string; reference: string | null }> = [
-      {
-        amount: paymentAmount,
-        method,
-        reference:
-          input.paymentMethod === "MPESA" && input.mpesaMode === "MANUAL"
-            ? input.mpesaReference.trim()
-            : null,
-      },
-    ];
-    if (input.payments) {
-      for (const extra of input.payments) {
-        const extraMethod = extra.method === "MPESA" ? "MPESA_MANUAL" : extra.method === "CREDIT" ? "CREDIT" : "CASH";
-        paymentsList.push({
-          amount: Number(extra.amount),
-          method: extraMethod,
-          reference: extra.reference || null,
-        });
-      }
+    const totalCents = lines.reduce((sum, line) => sum + checkoutLineCents(
+      moneyToCents(line.expectedUnitPrice), line.quantity, line.discountPercent,
+    ), 0);
+    const tender = calculateCheckoutPayments(totalCents, input);
+    if (tender.error !== null) {
+      throw new WorkspaceError("INVALID_PAYMENT", tender.error);
     }
 
     const response = await apiRequest<BackendSale>("/sales", {
       body: {
-        cashTendered:
-          input.paymentMethod === "CASH"
-            ? Number(input.cashTendered ?? total.toFixed(2))
-            : null,
+        cashTendered: tender.cashTendered === null ? null : Number(tender.cashTendered),
         clientSaleId: input.idempotencyKey,
         customerId: input.customerId || null,
         items: lines,
         note: null,
-        payments: paymentsList,
+        payments: tender.payments.map((payment) => ({
+          ...payment,
+          amount: Number(payment.amount),
+          method: payment.method === "MPESA"
+            ? input.mpesaMode === "STK" && input.paymentMethod === "MPESA" ? "M_PESA" : "MPESA_MANUAL"
+            : payment.method,
+        })),
         prescriptionReferenceId: input.prescriptionReferenceId || null,
-        shiftId: state.currentShiftId,
+        shiftId,
       },
       idempotencyKey: input.idempotencyKey,
       method: "POST",
+    }).catch((error: unknown) => {
+      if (input.origin && error instanceof ApiClientError && error.code === "SHIFT_NOT_ACTIVE") {
+        throw new WorkspaceError("SHIFT_NOT_ACTIVE", "The original shift is closed. Reconcile the queued sale with your manager.");
+      }
+      throw error;
     });
     const saleId = response.data.id ?? response.data.saleId;
     if (input.paymentMethod === "MPESA" && input.mpesaMode === "STK") {
@@ -1211,6 +1208,7 @@ export class LiveWorkspaceGateway implements WorkspaceGateway {
       cashTendered:
         sale.cashTendered == null ? null : amount(sale.cashTendered),
       changeDue: sale.changeDue == null ? null : amount(sale.changeDue),
+      amountOwed: sale.amountOwed == null ? null : amount(sale.amountOwed),
       shiftId: sale.shiftId,
       status,
       subtotal: amount(sale.subtotal),

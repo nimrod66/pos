@@ -133,7 +133,8 @@ export function StockCountsPage() {
 
   useEffect(() => {
     if (!canRead) return;
-    void loadCounts();
+    const timer = window.setTimeout(() => void loadCounts(), 0);
+    return () => window.clearTimeout(timer);
   }, [canRead]);
 
   function openCreate() {
