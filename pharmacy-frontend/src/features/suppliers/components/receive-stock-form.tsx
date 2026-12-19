@@ -48,10 +48,13 @@ export function ReceiveStockForm() {
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    if (!supplierId && activeSuppliers[0]) setSupplierId(activeSuppliers[0].id);
-    if (lines.length === 0 && activeMedicines[0]) {
-      setLines([emptyLine(activeMedicines[0].id, activeMedicines[0].buyingPrice)]);
-    }
+    const timer = window.setTimeout(() => {
+      if (activeSuppliers[0]) setSupplierId((current) => current || activeSuppliers[0].id);
+      if (activeMedicines[0]) {
+        setLines((current) => current.length ? current : [emptyLine(activeMedicines[0].id, activeMedicines[0].buyingPrice)]);
+      }
+    }, 0);
+    return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSuppliers.length, activeMedicines.length]);
 

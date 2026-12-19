@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 
 /**
@@ -8,13 +8,12 @@ import { ChevronLeft, ChevronRight } from "lucide-react";
  * Keeps page state, clamps when the dataset shrinks, and exposes slices.
  */
 export function usePagination<T>(rows: T[], pageSize = 25) {
-  const [page, setPage] = useState(1);
+  const [requestedPage, setPage] = useState(1);
   const total = rows.length;
   const pageCount = Math.max(1, Math.ceil(total / pageSize));
 
-  useEffect(() => {
-    if (page > pageCount) setPage(pageCount);
-  }, [page, pageCount]);
+  const page = Math.min(requestedPage, pageCount);
+  if (page !== requestedPage) setPage(page);
 
   const pageRows = useMemo(() => {
     const start = (page - 1) * pageSize;

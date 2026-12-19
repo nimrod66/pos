@@ -868,16 +868,6 @@ public SaleService(SalesRepository salesRepository,
                     throw new BadRequestException("Credit amount cannot exceed the sale total",
                             "CREDIT_AMOUNT_EXCEEDS_TOTAL");
                 }
-                BigDecimal currentBalance = sale.getCustomer().getBalance() != null
-                        ? sale.getCustomer().getBalance() : BigDecimal.ZERO;
-                BigDecimal newOwed = total.subtract(submitted).subtract(amount).negate();
-                BigDecimal projectedBalance = currentBalance.add(newOwed);
-                if (sale.getCustomer().getCreditLimit() != null
-                        && projectedBalance.compareTo(sale.getCustomer().getCreditLimit()) > 0) {
-                    throw new BadRequestException("Credit limit exceeded. Current balance: "
-                            + currentBalance + ", limit: " + sale.getCustomer().getCreditLimit(),
-                            "CREDIT_LIMIT_EXCEEDED");
-                }
             } else if (reference != null) {
                 throw new BadRequestException("Cash payments cannot include a transaction reference",
                         "INVALID_PAYMENT_REFERENCE");
@@ -896,7 +886,9 @@ public SaleService(SalesRepository salesRepository,
                     .build();
             sale.getPayment().add(payment);
             if (method != Payment.PaymentMethod.CREDIT) submitted = submitted.add(amount);
-            if (method != Payment.PaymentMethod.M_PESA) paid = paid.add(amount);
+            if (method != Payment.PaymentMethod.M_PESA && method != Payment.PaymentMethod.CREDIT) {
+                paid = paid.add(amount);
+            }
             if (method == Payment.PaymentMethod.CASH) cashApplied = cashApplied.add(amount);
             if (method == Payment.PaymentMethod.CREDIT) creditAmount = creditAmount.add(amount);
         }
@@ -916,9 +908,18 @@ public SaleService(SalesRepository salesRepository,
                     "PAYMENTS_EXCEED_TOTAL");
         }
 
-        if (amountOwed.signum() > 0 && creditAmount.signum() == 0) {
+        if (amountOwed.compareTo(creditAmount) != 0) {
             throw new BadRequestException("Payments must equal the sale total of " + total,
                     "PAYMENT_TOTAL_MISMATCH");
+        }
+        if (creditAmount.signum() > 0) {
+            BigDecimal currentBalance = sale.getCustomer().getBalance() != null
+                    ? sale.getCustomer().getBalance() : BigDecimal.ZERO;
+            BigDecimal limit = sale.getCustomer().getCreditLimit();
+            if (limit != null && currentBalance.add(amountOwed).compareTo(limit) > 0) {
+                throw new BadRequestException("Credit limit exceeded. Current balance: "
+                        + currentBalance + ", limit: " + limit, "CREDIT_LIMIT_EXCEEDED");
+            }
         }
 
         BigDecimal tendered = dto.getCashTendered() == null

@@ -76,9 +76,9 @@ export function CustomerHistoryPage({
   }, [customerId]);
 
   useEffect(() => {
-    if (canRead) {
-      void loadHistory();
-    }
+    if (!canRead) return;
+    const timer = window.setTimeout(() => void loadHistory(), 0);
+    return () => window.clearTimeout(timer);
   }, [canRead, loadHistory]);
 
   function toggleSale(saleId: string) {

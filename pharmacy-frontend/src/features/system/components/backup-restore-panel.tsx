@@ -52,8 +52,11 @@ export function BackupRestorePanel() {
   }, []);
 
   useEffect(() => {
-    setLoading(true);
-    loadBackups().finally(() => setLoading(false));
+    const timer = window.setTimeout(() => {
+      setLoading(true);
+      void loadBackups().finally(() => setLoading(false));
+    }, 0);
+    return () => window.clearTimeout(timer);
   }, [loadBackups]);
 
   async function handleCreateBackup() {

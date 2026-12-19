@@ -392,7 +392,7 @@ function previewState(): PreviewTerminalState {
   return {
     terminals: [
       {
-        appVersion: "0.2.0",
+        appVersion: "0.2.1",
         branchId: "preview-main",
         branchName: "Main branch",
         firmwareVersion: null,
