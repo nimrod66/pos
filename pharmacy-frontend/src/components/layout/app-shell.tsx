@@ -4,6 +4,7 @@ import type { LucideIcon } from "lucide-react";
 import {
   Activity,
   AlertTriangle,
+  ArrowRightLeft,
   BarChart3,
   Building2,
   ChevronDown,
@@ -11,30 +12,44 @@ import {
   ClipboardList,
   Boxes,
   ContactRound,
+  Database,
   FileText,
   FileClock,
+  FlaskConical,
+  History,
   LayoutDashboard,
+  LogIn,
   LogOut,
   Menu,
   Monitor,
+  Percent,
   Pill,
   ReceiptText,
   RefreshCw,
   Settings2,
+  ShieldAlert,
   ShoppingCart,
+  ShieldCheck,
   Truck,
   Users,
+  Wallet,
   X,
+  ListChecks,
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
 import { BrandMark } from "@/components/brand-mark";
+import { CommandPalette } from "@/components/ui/command-palette";
+import { PageTransition } from "@/components/ui/page-transition";
+import { Skeleton } from "@/components/ui/skeleton";
+import { ThemeToggle } from "@/components/ui/theme-toggle";
 import { AccessRestricted } from "@/features/auth/components/access-restricted";
 import {
   canAccess,
   canAccessPath,
+  homePathForPermissions,
   PERMISSIONS,
   roleLabel,
   type AccessRule,
@@ -107,6 +122,20 @@ export const appNavigation: NavigationItem[] = [
     section: "Operations",
   },
   {
+    href: "/inventory/stock-counts",
+    icon: ListChecks,
+    label: "Stock counts",
+    access: { allOf: [PERMISSIONS.STOCK_COUNT_READ] },
+    section: "Operations",
+  },
+  {
+    href: "/inventory/transfers",
+    icon: ArrowRightLeft,
+    label: "Stock transfers",
+    access: { allOf: [PERMISSIONS.STOCK_TRANSFER_READ] },
+    section: "Operations",
+  },
+  {
     href: "/suppliers",
     icon: Truck,
     label: "Suppliers & GRN",
@@ -142,6 +171,27 @@ export const appNavigation: NavigationItem[] = [
     section: "Operations",
   },
   {
+    href: "/expenses",
+    icon: Wallet,
+    label: "Expenses",
+    access: { allOf: [PERMISSIONS.EXPENSE_READ] },
+    section: "Operations",
+  },
+  {
+    href: "/insurance",
+    icon: ClipboardCheck,
+    label: "Insurance",
+    access: { allOf: [PERMISSIONS.INSURANCE_READ] },
+    section: "Operations",
+  },
+  {
+    href: "/admin/controlled-drugs",
+    icon: ShieldCheck,
+    label: "Controlled drugs",
+    access: { allOf: [PERMISSIONS.CONTROLLED_DRUGS_READ] },
+    section: "Operations",
+  },
+  {
     href: "/reports",
     icon: BarChart3,
     label: "Reports",
@@ -155,6 +205,20 @@ export const appNavigation: NavigationItem[] = [
     icon: Users,
     label: "Staff",
     access: { allOf: [PERMISSIONS.USER_MANAGE] },
+    section: "Management",
+  },
+  {
+    href: "/admin/branches",
+    icon: Building2,
+    label: "Branches",
+    access: { allOf: [PERMISSIONS.SETTINGS_MANAGE] },
+    section: "Management",
+  },
+  {
+    href: "/admin/shifts",
+    icon: History,
+    label: "Shift history",
+    access: { allOf: [PERMISSIONS.SHIFT_VARIANCE_APPROVE] },
     section: "Management",
   },
   {
@@ -179,6 +243,41 @@ export const appNavigation: NavigationItem[] = [
     section: "Management",
   },
   {
+    href: "/admin/dosage-forms",
+    icon: FlaskConical,
+    label: "Dosage forms",
+    access: { allOf: [PERMISSIONS.MEDICINE_READ] },
+    section: "Management",
+  },
+  {
+    href: "/admin/tax-categories",
+    icon: Percent,
+    label: "Tax categories",
+    access: { allOf: [PERMISSIONS.SETTINGS_MANAGE] },
+    section: "Management",
+  },
+  {
+    href: "/admin/drug-interactions",
+    icon: ShieldAlert,
+    label: "Drug interactions",
+    access: { allOf: [PERMISSIONS.MEDICINE_READ] },
+    section: "Management",
+  },
+  {
+    href: "/admin/login-history",
+    icon: LogIn,
+    label: "Login history",
+    access: { allOf: [PERMISSIONS.USER_MANAGE] },
+    section: "Management",
+  },
+  {
+    href: "/admin/sync-queue",
+    icon: Database,
+    label: "Sync queue",
+    access: { allOf: [PERMISSIONS.SETTINGS_MANAGE] },
+    section: "Management",
+  },
+  {
     href: "/system",
     icon: Activity,
     label: "System health",
@@ -197,12 +296,11 @@ export function visibleNavigation(
 function LoadingWorkspace() {
   return (
     <div className="flex min-h-screen items-center justify-center bg-[var(--surface-muted)]">
-      <div className="flex items-center gap-3 text-sm text-[var(--text-muted)]">
-        <span
-          className="size-4 animate-spin rounded-full border-2 border-[var(--border-strong)] border-t-[var(--brand)]"
-          aria-hidden="true"
-        />
-        Restoring workspace
+      <div className="w-full max-w-sm space-y-4 rounded-md border border-[var(--border)] bg-[var(--surface-raised)] p-5">
+        <Skeleton className="h-4 w-32" />
+        <Skeleton className="h-9 w-full" />
+        <Skeleton className="h-9 w-4/5" />
+        <p className="text-sm text-[var(--text-muted)]">Restoring workspace</p>
       </div>
     </div>
   );
@@ -217,6 +315,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [switchingBranch, setSwitchingBranch] = useState(false);
   const [branchError, setBranchError] = useState<string | null>(null);
   const session = useAuthStore((state) => state.session);
+  const offline = useAuthStore((state) => state.offline);
   const signOut = useAuthStore((state) => state.signOut);
   const switchBranch = useAuthStore((state) => state.switchBranch);
   const status = useAuthStore((state) => state.status);
@@ -314,7 +413,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
       <aside
         className={cn(
-          "fixed inset-y-0 left-0 z-40 flex w-64 flex-col border-r border-[var(--border)] bg-white transition-transform print:hidden lg:translate-x-0",
+          "fixed inset-y-0 left-0 z-40 flex w-64 flex-col border-r border-[var(--border)] bg-[var(--surface-raised)] transition-transform print:hidden lg:translate-x-0",
           navigationOpen
             ? "visible translate-x-0"
             : "invisible -translate-x-full lg:visible",
@@ -390,7 +489,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </aside>
 
       <div className="min-h-screen print:min-h-0 print:pl-0 lg:pl-64">
-        <header className="sticky top-0 z-20 flex h-16 items-center border-b border-[var(--border)] bg-white px-4 print:hidden sm:px-6">
+        <header className="sticky top-0 z-20 flex h-16 items-center border-b border-[var(--border)] bg-[var(--surface-raised)] px-4 print:hidden sm:px-6">
           <button
             type="button"
             aria-label="Open navigation"
@@ -442,7 +541,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="ml-auto flex items-center gap-3">
+            <CommandPalette items={navigation} />
             <NotificationMenu branchId={session.user.activeBranch.id} />
+            <ThemeToggle />
             {shiftAccess ? (
               <Link
                 href="/shifts/current"
@@ -476,7 +577,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   size={15}
                 />
               </summary>
-              <div className="absolute right-0 mt-2 w-60 rounded-md border border-[var(--border)] bg-white p-2 shadow-lg">
+              <div className="absolute right-0 mt-2 w-60 rounded-md border border-[var(--border)] bg-[var(--surface-raised)] p-2 shadow-lg">
                 <div className="border-b border-[var(--border)] px-2 py-2.5">
                   <p className="truncate text-sm font-semibold">
                     {session.user.displayName}
@@ -502,6 +603,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <PeripheralHealthBar
             canConfigure={session.user.permissions.includes(PERMISSIONS.TERMINAL_READ)}
           />
+        ) : null}
+
+        {offline ? (
+          <div
+            role="status"
+            className="mt-3 flex flex-wrap items-center gap-2 rounded-md border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-3 py-2 text-sm text-[var(--warning)] print:hidden"
+          >
+            <AlertTriangle aria-hidden="true" size={16} />
+            Working offline - the server is unreachable. Sales will fail until
+            the connection returns.
+          </div>
         ) : null}
 
         <main className="mx-auto w-full max-w-[1500px] px-4 py-6 print:max-w-none print:p-0 sm:px-6 sm:py-8">
@@ -538,7 +650,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </button>
             </div>
           ) : null}
-          {routeAllowed ? children : <AccessRestricted />}
+          {routeAllowed ? (
+            <PageTransition routeKey={pathname}>{children}</PageTransition>
+          ) : (
+            <AccessRestricted
+              homePath={(() => {
+                const home = homePathForPermissions(session.user.permissions);
+                return canAccessPath(home, session.user.permissions) ? home : undefined;
+              })()}
+            />
+          )}
         </main>
       </div>
     </div>

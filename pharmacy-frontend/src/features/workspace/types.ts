@@ -2,7 +2,7 @@ import type { TenantRole } from "@/features/auth/access-control";
 
 export type MedicineStatus = "ACTIVE" | "INACTIVE";
 export type SupplierStatus = "ACTIVE" | "INACTIVE";
-export type PaymentMethod = "CASH" | "MPESA";
+export type PaymentMethod = "CASH" | "MPESA" | "CREDIT";
 export type SaleStatus =
   | "COMPLETED"
   | "PARTIALLY_RETURNED"
@@ -23,6 +23,9 @@ export interface Unit {
   id: string;
   name: string;
   symbol: string;
+  parentUnitId: string | null;
+  parentUnitName: string | null;
+  conversionFactor: number | null;
 }
 
 export interface Manufacturer {
@@ -47,9 +50,13 @@ export interface Medicine {
   genericName: string;
   categoryId: string;
   unitId: string;
+  buyingUnitId: string | null;
+  buyingUnitName: string | null;
+  packSize: number | null;
   manufacturer: string;
   taxCategory: "EXEMPT" | "VAT_16" | "ZERO_RATED";
   prescriptionRequired: boolean;
+  controlledDrug: boolean;
   buyingPrice: string;
   sellingPrice: string;
   reorderLevel: number;
@@ -75,6 +82,7 @@ export interface Batch {
   quantity: number;
   unitCost: string;
   receivedAt: string;
+  shelfLocation: string | null;
 }
 
 export interface StockMovement {
@@ -134,6 +142,10 @@ export interface Sale {
   taxTotal: string;
   total: string;
   refundTotal: string;
+  cashTendered: string | null;
+  changeDue: string | null;
+  amountOwed?: string | null;
+  customerKraPin?: string | null;
   idempotencyKey: string;
 }
 
@@ -160,6 +172,8 @@ export interface StaffUser {
   jobTitle: string;
   roles: StaffRole[];
   status: "ACTIVE" | "DISABLED";
+  branchId?: string | null;
+  branchName?: string | null;
 }
 
 export interface StaffInput {
@@ -169,12 +183,15 @@ export interface StaffInput {
   jobTitle: string;
   roles: StaffRole[];
   password?: string;
+  branchId?: string;
 }
 
 export interface PharmacySettings {
   pharmacyName: string;
   branchName: string;
   phone: string;
+  kraPin: string;
+  address: string;
   receiptPrefix: string;
   receiptFooter: string;
   receiptPaperWidth: "58MM" | "80MM";
@@ -191,9 +208,12 @@ export interface MedicineInput {
   genericName: string;
   categoryId: string;
   unitId: string;
+  buyingUnitId: string | null;
+  packSize: number | null;
   manufacturer: string;
-  taxCategory: Medicine["taxCategory"];
+  taxCategory: "EXEMPT" | "VAT_16" | "ZERO_RATED";
   prescriptionRequired: boolean;
+  controlledDrug: boolean;
   buyingPrice: string;
   sellingPrice: string;
   reorderLevel: number;
@@ -206,6 +226,14 @@ export interface SupplierInput {
   email: string;
 }
 
+export interface ReceiveStockLine {
+  medicineId: string;
+  batchNumber: string;
+  expiryDate: string;
+  quantity: number;
+  unitCost: string;
+}
+
 export interface ReceiveStockInput {
   idempotencyKey: string;
   supplierId: string;
@@ -214,14 +242,31 @@ export interface ReceiveStockInput {
   expiryDate: string;
   quantity: number;
   unitCost: string;
+  /** Multi-batch receiving: when present, takes precedence over the single fields. */
+  lines?: ReceiveStockLine[];
   supplierInvoiceNumber?: string;
   remarks?: string;
 }
 
+export interface CheckoutOrigin {
+  cashierId: string;
+  branchId: string;
+  shiftId: string;
+}
+
 export interface CheckoutInput {
   idempotencyKey: string;
+  origin?: CheckoutOrigin;
   customerId?: string;
-  items: Array<{ lineId?: string; medicineId: string; quantity: number }>;
+  items: Array<{
+    lineId?: string;
+    medicineId: string;
+    quantity: number;
+    discountPercent?: number;
+    sellingUnitId?: string;
+    unitConversion?: number;
+    expectedUnitPrice?: string;
+  }>;
   paymentMethod: PaymentMethod;
   mpesaMode: "STK" | "MANUAL";
   mpesaPhone: string;
@@ -229,6 +274,8 @@ export interface CheckoutInput {
   pharmacistApproved: boolean;
   cashTendered?: string;
   prescriptionReferenceId?: string;
+  creditAmount?: string;
+  payments?: Array<{ method: PaymentMethod; amount: string; reference?: string }>;
 }
 
 export interface PaymentCapabilities {
@@ -264,10 +311,10 @@ export interface PosLookupItem {
 export interface DashboardReport {
   pharmacyWide: boolean;
   date: string;
-  completedSalesCount: number;
-  grossSales: string;
-  refunds: string;
-  netSales: string;
+  completedSalesCount: number | null;
+  grossSales: string | null;
+  refunds: string | null;
+  netSales: string | null;
   lowStockCount: number;
   totalStockItems: number;
   nearExpiryCount: number;
@@ -297,6 +344,31 @@ export interface SalesReport {
   }>;
 }
 
+export interface FinancialSummary {
+  branchId: string | null;
+  pharmacyWide: boolean;
+  from: string;
+  to: string;
+  grossSales: string;
+  salesReturns: string;
+  netSales: string;
+  totalCostOfGoodsSold: string;
+  grossProfit: string;
+  grossMarginPercent: number;
+  totalExpenses: string;
+  expensesByCategory: Array<{
+    categoryId: string | null;
+    categoryName: string;
+    totalAmount: string;
+    transactionCount: number;
+  }>;
+  netProfit: string;
+  netProfitMarginPercent: number;
+  cashCollected: string;
+  mpesaCollected: string;
+  creditCollected: string;
+}
+
 export interface InventoryReport {
   pharmacyWide: boolean;
   asOf: string;
@@ -315,4 +387,209 @@ export interface InventoryReport {
     available: number;
     reorderLevel: number;
   }>;
+}
+
+export interface PluRow {
+  medicineId: string;
+  medicineName: string;
+  sku: string;
+  unitPrice: string;
+  quantitySold: number;
+  revenue: string;
+  remainingStock: number;
+}
+
+export interface StockCountItem {
+  id: string;
+  medicineBatchId: string;
+  batchNumber: string;
+  medicineName: string;
+  systemQuantity: number;
+  countedQuantity: number | null;
+  variance: number | null;
+  status: string;
+}
+
+export interface StockCount {
+  id: string;
+  countNumber: string;
+  branchId: string;
+  branchName: string;
+  status: "DRAFT" | "IN_PROGRESS" | "COMPLETED" | "RECONCILED";
+  notes: string | null;
+  countedById: string;
+  countedByName: string;
+  itemCount: number;
+  varianceCount: number;
+  createdAt: string;
+  completedAt: string | null;
+  items: StockCountItem[];
+}
+
+export interface StockCountItemInput {
+  medicineBatchId: string;
+  countedQuantity: number;
+}
+
+export interface StockCountInput {
+  notes?: string;
+  items: StockCountItemInput[];
+}
+
+export interface StockTransferItem {
+  id: string;
+  medicineBatchId: string;
+  batchNumber: string;
+  medicineName: string;
+  quantity: number;
+}
+
+export interface StockTransfer {
+  id: string;
+  transferNumber: string;
+  sourceBranchId: string;
+  sourceBranchName: string;
+  destBranchId: string;
+  destBranchName: string;
+  status: "PENDING" | "APPROVED" | "REJECTED" | "IN_TRANSIT" | "RECEIVED";
+  notes: string | null;
+  requestedByName: string;
+  approvedByName: string | null;
+  receivedByName: string | null;
+  itemCount: number;
+  createdAt: string;
+  approvedAt: string | null;
+  receivedAt: string | null;
+  items: StockTransferItem[];
+}
+
+export interface StockTransferItemInput {
+  medicineBatchId: string;
+  quantity: number;
+}
+
+export interface StockTransferInput {
+  destBranchId: string;
+  notes?: string;
+  items: StockTransferItemInput[];
+}
+
+export interface ProfitMedicine {
+  medicineId: string;
+  medicineName: string;
+  sku: string;
+  quantitySold: number;
+  revenue: string;
+  costOfGoods: string;
+  profit: string;
+  marginPercent: number;
+}
+
+export interface ProfitReport {
+  from: string;
+  to: string;
+  totalRevenue: string;
+  totalCostOfGoodsSold: string;
+  grossProfit: string;
+  grossMarginPercent: number;
+  medicineBreakdown: ProfitMedicine[];
+}
+
+export interface SlowStockItem {
+  medicineId: string;
+  medicineName: string;
+  sku: string;
+  currentStock: number;
+  soldLast90Days: number;
+  daysSinceLastSale: number;
+  stockValue: string;
+  velocityCategory: string;
+}
+
+export interface SlowStockReport {
+  asOf: string;
+  totalItems: number;
+  slowMovingCount: number;
+  deadStockCount: number;
+  slowMovingValue: string;
+  deadStockValue: string;
+  items: SlowStockItem[];
+}
+
+export interface ReorderItem {
+  medicineId: string;
+  medicineName: string;
+  sku: string;
+  currentStock: number;
+  reorderLevel: number;
+  soldLast30Days: number;
+  suggestedOrderQty: number;
+  estimatedCost: string;
+  urgency: string;
+}
+
+export interface ReorderSuggestionReport {
+  branchId: string;
+  totalMedicines: number;
+  needReorder: number;
+  items: ReorderItem[];
+}
+
+export interface SupplierPriceDetail {
+  supplierId: string;
+  supplierName: string;
+  lastUnitCost: string;
+  totalQuantityPurchased: number;
+  purchaseCount: number;
+  lastPurchaseDate: string | null;
+  averageCost: string;
+}
+
+export interface SupplierPriceComparison {
+  medicineId: string;
+  medicineName: string;
+  sku: string;
+  suppliers: SupplierPriceDetail[];
+}
+
+export interface CustomerSaleItem {
+  medicineName: string;
+  quantity: number;
+  unitPrice: string;
+  lineTotal: string;
+}
+
+export interface CustomerSale {
+  id: string;
+  completedAt: string;
+  total: string;
+  paymentMethod: string;
+  items: CustomerSaleItem[];
+}
+
+export interface CustomerPrescriptionItem {
+  medicineName: string;
+  dosage: string | null;
+  quantity: number;
+}
+
+export interface CustomerPrescription {
+  id: string;
+  prescriptionNumber: string;
+  doctorName: string;
+  diagnosis: string | null;
+  issuedDate: string;
+  status: string;
+  items: CustomerPrescriptionItem[];
+}
+
+export interface CustomerHistory {
+  customerId: string;
+  fullName: string;
+  phoneNumber: string | null;
+  loyaltyPoints: number;
+  totalSales: number;
+  totalSpent: string;
+  recentSales: CustomerSale[];
+  prescriptions: CustomerPrescription[];
 }

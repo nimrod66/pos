@@ -18,6 +18,8 @@ import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.http.HttpMethod;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import com.example.pos.operations.model.OperationalMetricEvent;
+import com.example.pos.operations.service.OperationalMetricsService;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler;
@@ -91,7 +93,7 @@ public class SecurityConfig {
     public FilterRegistrationBean<AbsoluteSessionTimeoutFilter> absoluteSessionFilterRegistration(
             AbsoluteSessionTimeoutFilter filter) {
         FilterRegistrationBean<AbsoluteSessionTimeoutFilter> registration = new FilterRegistrationBean<>(filter);
-        registration.setEnabled(false);
+        registration.setEnabled(true);
         return registration;
     }
 
@@ -100,7 +102,8 @@ public class SecurityConfig {
                                            HttpSessionCsrfTokenRepository csrfTokenRepository,
                                            SecurityContextRepository securityContextRepository,
                                            ObjectMapper objectMapper,
-                                           AbsoluteSessionTimeoutFilter absoluteSessionTimeoutFilter) throws Exception {
+                                           AbsoluteSessionTimeoutFilter absoluteSessionTimeoutFilter,
+                                           OperationalMetricsService metricsService) throws Exception {
         CsrfTokenRequestAttributeHandler handler = new CsrfTokenRequestAttributeHandler();
         handler.setCsrfRequestAttributeName("_csrf");
 
@@ -117,7 +120,7 @@ public class SecurityConfig {
                             "/api/v1/payments/mpesa/callback",
                             "/api/v1/payments/paystack/callback",
                             "/api/v1/payments/stripe/callback",
-                            "/api/v1/sync/**");
+                            "/api/v1/sync/health");
                 } else {
                     csrf.disable();
                 }
@@ -138,6 +141,18 @@ public class SecurityConfig {
                     String message = "CSRF_VALIDATION_FAILED".equals(code)
                             ? "The secure request token is missing or invalid"
                             : "You do not have permission to perform this action";
+                    metricsService.record(
+                            "CSRF_VALIDATION_FAILED".equals(code)
+                                    ? OperationalMetricEvent.EventType.LOGIN
+                                    : OperationalMetricEvent.EventType.PERMISSION_DENIED,
+                            OperationalMetricEvent.EventStatus.FAILED,
+                            code,
+                            "security-filter",
+                            request.getHeader("X-Terminal-ID"),
+                            null,
+                            request.getHeader("Idempotency-Key"),
+                            null,
+                            request.getMethod() + " " + request.getRequestURI());
                     writeSecurityError(objectMapper, response, request.getRequestURI(),
                         HttpServletResponse.SC_FORBIDDEN, code, message);
                 }))
@@ -148,46 +163,44 @@ public class SecurityConfig {
             .authorizeHttpRequests(auth -> auth
                 .requestMatchers("/api/v1/auth/csrf", "/api/v1/auth/login",
                     "/actuator/health", "/actuator/info",
-                    "/swagger-ui/**", "/v3/api-docs/**",
                     "/api/v1/payments/mpesa/callback",
                     "/api/v1/payments/paystack/callback",
                     "/api/v1/payments/stripe/callback",
                     "/api/v1/sync/health").permitAll()
+                .requestMatchers("/swagger-ui/**", "/v3/api-docs/**").authenticated()
                 .requestMatchers("/api/v1/auth/me", "/api/v1/auth/logout").authenticated()
                 // Deferred modules stay unreachable until their tenant and accounting workflows are complete.
                 .requestMatchers(
-                    "/api/v1/insurance/**",
                     "/api/v1/etims/**",
                     "/api/v1/compliance/**",
                     "/api/v1/invoices/**",
                     "/api/v1/credit-notes/**",
                     "/api/v1/debit-notes/**",
                     "/api/v1/receipts/fiscal/**",
-                    "/api/v1/expenses/**",
-                    "/api/v1/expense-categories/**",
                     "/api/v1/supplier-invoices/**",
                     "/api/v1/supplier-payments/**").denyAll()
+                .requestMatchers("/api/v1/insurance/**").hasAnyRole("OWNER", "BRANCH_MANAGER", "PHARMACIST", "CASHIER")
                 // Shared reference dictionaries are read-only in the pharmacy-facing MVP.
                 .requestMatchers(HttpMethod.POST,
                     "/api/v1/categories/**", "/api/v1/dosage-forms/**",
                     "/api/v1/units/**", "/api/v1/taxes/**",
                     "/api/v1/tax-categories/**", "/api/v1/manufacturers/**",
-                    "/api/v1/catalog/**", "/api/v1/role-permissions/**").denyAll()
+                    "/api/v1/catalog/**").denyAll()
                 .requestMatchers(HttpMethod.PUT,
                     "/api/v1/categories/**", "/api/v1/dosage-forms/**",
                     "/api/v1/units/**", "/api/v1/taxes/**",
                     "/api/v1/tax-categories/**", "/api/v1/manufacturers/**",
-                    "/api/v1/catalog/**", "/api/v1/role-permissions/**").denyAll()
+                    "/api/v1/catalog/**").denyAll()
                 .requestMatchers(HttpMethod.PATCH,
                     "/api/v1/categories/**", "/api/v1/dosage-forms/**",
                     "/api/v1/units/**", "/api/v1/taxes/**",
                     "/api/v1/tax-categories/**", "/api/v1/manufacturers/**",
-                    "/api/v1/catalog/**", "/api/v1/role-permissions/**").denyAll()
+                    "/api/v1/catalog/**").denyAll()
                 .requestMatchers(HttpMethod.DELETE,
                     "/api/v1/categories/**", "/api/v1/dosage-forms/**",
                     "/api/v1/units/**", "/api/v1/taxes/**",
                     "/api/v1/tax-categories/**", "/api/v1/manufacturers/**",
-                    "/api/v1/catalog/**", "/api/v1/role-permissions/**").denyAll()
+                    "/api/v1/catalog/**").denyAll()
                 .requestMatchers("/api/v1/sync/push").hasAnyRole("TERMINAL", "OWNER", "PLATFORM_ADMIN")
                 .requestMatchers("/api/v1/pharmacies/**").hasAnyRole("OWNER", "PLATFORM_ADMIN")
                 .requestMatchers("/api/v1/branches/**").hasAnyRole("OWNER", "PLATFORM_ADMIN")
@@ -196,7 +209,7 @@ public class SecurityConfig {
                 .requestMatchers("/api/v1/login-history/**").hasAnyRole("OWNER", "BRANCH_MANAGER", "PLATFORM_ADMIN")
                 .requestMatchers("/api/v1/roles/**").hasAnyRole("OWNER", "PLATFORM_ADMIN")
                 .requestMatchers("/api/v1/permissions/**").hasAnyRole("OWNER", "PLATFORM_ADMIN")
-                .requestMatchers("/api/v1/role-permissions/**").hasAnyRole("OWNER", "PLATFORM_ADMIN")
+                
                 .requestMatchers("/api/v1/system-settings/**").authenticated()
                 .requestMatchers("/api/v1/medicines/**").hasAnyRole("OWNER", "BRANCH_MANAGER", "PHARMACIST", "CASHIER", "STORE_KEEPER", "PHARMACY_TECHNICIAN")
                 .requestMatchers("/api/v1/batches/**").hasAnyAuthority(
@@ -207,7 +220,7 @@ public class SecurityConfig {
                     PermissionCodes.INVENTORY_READ,
                     PermissionCodes.INVENTORY_ADJUST_REQUEST,
                     PermissionCodes.INVENTORY_ADJUST_APPROVE)
-                .requestMatchers("/api/v1/suppliers/**").hasAnyRole("OWNER", "BRANCH_MANAGER", "STORE_KEEPER", "PHARMACY_TECHNICIAN")
+                .requestMatchers("/api/v1/suppliers/**").hasAnyRole("OWNER", "BRANCH_MANAGER", "STORE_KEEPER", "PHARMACY_TECHNICIAN", "CASHIER")
                 .requestMatchers("/api/v1/purchase-orders/**").hasAnyAuthority(
                     PermissionCodes.PURCHASE_ORDER_READ,
                     PermissionCodes.PURCHASE_ORDER_WRITE,
@@ -223,21 +236,23 @@ public class SecurityConfig {
                     PermissionCodes.SALE_READ, PermissionCodes.SALE_RETURN)
                 .requestMatchers("/api/v1/prescriptions/**").hasAnyRole("OWNER", "BRANCH_MANAGER", "PHARMACIST", "PHARMACY_TECHNICIAN")
                 .requestMatchers("/api/v1/dispensary/**").hasAnyRole("OWNER", "PHARMACIST")
-                .requestMatchers("/api/v1/expenses/**").hasAnyRole("OWNER", "BRANCH_MANAGER")
-                .requestMatchers("/api/v1/expense-categories/**").hasAnyRole("OWNER", "BRANCH_MANAGER")
+                .requestMatchers("/api/v1/expenses/**").hasAnyRole("OWNER", "BRANCH_MANAGER", "CASHIER")
+                .requestMatchers("/api/v1/expense-categories/**").hasAnyRole("OWNER", "BRANCH_MANAGER", "CASHIER")
                 .requestMatchers("/api/v1/cash-drawers/**").hasAnyRole("OWNER", "BRANCH_MANAGER", "CASHIER")
                 .requestMatchers("/api/v1/shifts/**").hasAnyRole("OWNER", "BRANCH_MANAGER", "PHARMACIST", "CASHIER", "PHARMACY_TECHNICIAN")
                 .requestMatchers("/api/v1/expiry-logs/**").hasAnyRole("OWNER", "BRANCH_MANAGER", "STORE_KEEPER")
-                .requestMatchers("/api/v1/etims/**").hasAnyRole("OWNER", "BRANCH_MANAGER", "FINANCE")
-                .requestMatchers("/api/v1/compliance/**").hasAnyRole("OWNER", "BRANCH_MANAGER", "FINANCE")
                 .requestMatchers("/api/v1/controlled-drugs/**").hasAnyRole("OWNER", "PHARMACIST")
+                .requestMatchers("/api/v1/stock-counts/**").hasAnyAuthority(
+                    "stock_count.read", "stock_count.write")
+                .requestMatchers("/api/v1/stock-transfers/**").hasAnyAuthority(
+                    "stock_transfer.read", "stock_transfer.write")
                 .requestMatchers("/api/v1/categories/**").hasAuthority(PermissionCodes.MEDICINE_READ)
                 .requestMatchers("/api/v1/dosage-forms/**").hasAuthority(PermissionCodes.MEDICINE_READ)
                 .requestMatchers("/api/v1/units/**").hasAuthority(PermissionCodes.MEDICINE_READ)
                 .requestMatchers("/api/v1/taxes/**").hasAnyRole("OWNER", "BRANCH_MANAGER")
                 .requestMatchers("/api/v1/tax-categories/**").hasAuthority(PermissionCodes.MEDICINE_READ)
                 .requestMatchers("/api/v1/invoices/**").hasAnyRole("OWNER", "BRANCH_MANAGER", "CASHIER", "PHARMACIST")
-                .requestMatchers("/api/v1/credit-notes/**", "/api/v1/debit-notes/**").hasAnyRole("OWNER", "BRANCH_MANAGER", "FINANCE")
+                .requestMatchers("/api/v1/credit-notes/**", "/api/v1/debit-notes/**").hasAnyRole("OWNER", "BRANCH_MANAGER")
                 .requestMatchers("/api/v1/manufacturers/**").hasAuthority(PermissionCodes.MEDICINE_READ)
                 .requestMatchers("/api/v1/user-branch-roles/**").hasAnyRole("OWNER", "PLATFORM_ADMIN")
                 .requestMatchers("/api/v1/audit-logs/**").hasAnyRole("OWNER", "BRANCH_MANAGER", "PLATFORM_ADMIN")
@@ -260,7 +275,6 @@ public class SecurityConfig {
                 .requestMatchers("/api/v1/sync/**").authenticated()
                 .requestMatchers("/api/v1/system/**").authenticated()
                 .requestMatchers("/api/v1/catalog/**").authenticated()
-                .requestMatchers("/api/v1/insurance/**").authenticated()
                 .anyRequest().authenticated());
 
         return http.build();

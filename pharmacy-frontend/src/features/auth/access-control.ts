@@ -18,6 +18,8 @@ export const PERMISSIONS = {
   SUPPLIER_WRITE: "supplier.write",
   CUSTOMER_READ: "customer.read",
   CUSTOMER_WRITE: "customer.write",
+  CUSTOMER_ACCOUNT_READ: "customer.account.read",
+  CUSTOMER_ACCOUNT_WRITE: "customer.account.write",
   PURCHASE_ORDER_READ: "purchase_order.read",
   PURCHASE_ORDER_WRITE: "purchase_order.write",
   SHIFT_OPEN: "shift.open",
@@ -25,7 +27,6 @@ export const PERMISSIONS = {
   SHIFT_VARIANCE_APPROVE: "shift.variance.approve",
   REPORT_SALES_READ: "report.sales.read",
   REPORT_INVENTORY_READ: "report.inventory.read",
-  REPORT_PROFIT_READ: "report.profit.read",
   USER_MANAGE: "user.manage",
   SETTINGS_MANAGE: "settings.manage",
   AUDIT_READ: "audit.read",
@@ -33,6 +34,16 @@ export const PERMISSIONS = {
   TERMINAL_MANAGE: "terminal.manage",
   PRESCRIPTION_READ: "prescription.read",
   PRESCRIPTION_APPROVE: "prescription.approve",
+  EXPENSE_READ: "expense.read",
+  EXPENSE_WRITE: "expense.write",
+  INSURANCE_READ: "insurance.read",
+  INSURANCE_WRITE: "insurance.write",
+  STOCK_COUNT_READ: "stock_count.read",
+  STOCK_COUNT_WRITE: "stock_count.write",
+  STOCK_TRANSFER_READ: "stock_transfer.read",
+  STOCK_TRANSFER_WRITE: "stock_transfer.write",
+  CONTROLLED_DRUGS_READ: "controlled_drugs.read",
+  CONTROLLED_DRUGS_WRITE: "controlled_drugs.write",
 } as const;
 
 export type Permission = (typeof PERMISSIONS)[keyof typeof PERMISSIONS];
@@ -80,12 +91,17 @@ export const ROLE_DEFINITIONS: readonly RoleDefinition[] = [
     scope: "BRANCH",
     permissions: [
       PERMISSIONS.DASHBOARD_READ,
+      PERMISSIONS.POS_SELL,
+      PERMISSIONS.SHIFT_OPEN,
+      PERMISSIONS.SHIFT_CLOSE,
       PERMISSIONS.POS_DISCOUNT_APPROVE,
       PERMISSIONS.SALE_READ,
       PERMISSIONS.SALE_RECEIPT_REPRINT,
       PERMISSIONS.SALE_VOID,
       PERMISSIONS.SALE_RETURN,
       PERMISSIONS.MEDICINE_READ,
+      PERMISSIONS.MEDICINE_WRITE,
+      PERMISSIONS.MEDICINE_PRICE_WRITE,
       PERMISSIONS.INVENTORY_READ,
       PERMISSIONS.INVENTORY_ADJUST_APPROVE,
       PERMISSIONS.SUPPLIER_READ,
@@ -98,6 +114,16 @@ export const ROLE_DEFINITIONS: readonly RoleDefinition[] = [
       PERMISSIONS.TERMINAL_READ,
       PERMISSIONS.TERMINAL_MANAGE,
       PERMISSIONS.PRESCRIPTION_READ,
+      PERMISSIONS.EXPENSE_READ,
+      PERMISSIONS.EXPENSE_WRITE,
+      PERMISSIONS.INSURANCE_READ,
+      PERMISSIONS.INSURANCE_WRITE,
+      PERMISSIONS.STOCK_COUNT_READ,
+      PERMISSIONS.STOCK_COUNT_WRITE,
+      PERMISSIONS.STOCK_TRANSFER_READ,
+      PERMISSIONS.STOCK_TRANSFER_WRITE,
+      PERMISSIONS.CONTROLLED_DRUGS_READ,
+      PERMISSIONS.CONTROLLED_DRUGS_WRITE,
     ],
   },
   {
@@ -117,6 +143,8 @@ export const ROLE_DEFINITIONS: readonly RoleDefinition[] = [
       PERMISSIONS.SHIFT_CLOSE,
       PERMISSIONS.PRESCRIPTION_READ,
       PERMISSIONS.PRESCRIPTION_APPROVE,
+      PERMISSIONS.CONTROLLED_DRUGS_READ,
+      PERMISSIONS.CONTROLLED_DRUGS_WRITE,
     ],
   },
   {
@@ -143,8 +171,10 @@ export const ROLE_DEFINITIONS: readonly RoleDefinition[] = [
     description: "Receiving, stock counts, transfers, and expiry work.",
     scope: "BRANCH",
     permissions: [
+      PERMISSIONS.DASHBOARD_READ,
       PERMISSIONS.MEDICINE_READ,
       PERMISSIONS.MEDICINE_WRITE,
+      PERMISSIONS.MEDICINE_PRICE_WRITE,
       PERMISSIONS.INVENTORY_READ,
       PERMISSIONS.INVENTORY_RECEIVE,
       PERMISSIONS.INVENTORY_ADJUST_REQUEST,
@@ -153,6 +183,10 @@ export const ROLE_DEFINITIONS: readonly RoleDefinition[] = [
       PERMISSIONS.PURCHASE_ORDER_READ,
       PERMISSIONS.PURCHASE_ORDER_WRITE,
       PERMISSIONS.REPORT_INVENTORY_READ,
+      PERMISSIONS.STOCK_COUNT_READ,
+      PERMISSIONS.STOCK_COUNT_WRITE,
+      PERMISSIONS.STOCK_TRANSFER_READ,
+      PERMISSIONS.STOCK_TRANSFER_WRITE,
     ],
   },
   {
@@ -161,6 +195,7 @@ export const ROLE_DEFINITIONS: readonly RoleDefinition[] = [
     description: "Assisted dispensing, counter sales, customers, and stock receiving.",
     scope: "BRANCH",
     permissions: [
+      PERMISSIONS.DASHBOARD_READ,
       PERMISSIONS.POS_SELL,
       PERMISSIONS.SALE_READ,
       PERMISSIONS.SALE_RECEIPT_REPRINT,
@@ -270,12 +305,20 @@ const routeAccessRules: Array<{
     rule: { allOf: [PERMISSIONS.SUPPLIER_READ] },
   },
   {
+    path: "/suppliers/invoices",
+    rule: { allOf: [PERMISSIONS.SUPPLIER_READ] },
+  },
+  {
     path: "/procurement/purchase-orders",
     rule: { allOf: [PERMISSIONS.PURCHASE_ORDER_READ] },
   },
   {
     path: "/customers",
     rule: { allOf: [PERMISSIONS.CUSTOMER_READ] },
+  },
+  {
+    path: "/customers/*/credit",
+    rule: { allOf: [PERMISSIONS.CUSTOMER_ACCOUNT_READ] },
   },
   {
     path: "/sales",
@@ -288,12 +331,48 @@ const routeAccessRules: Array<{
     },
   },
   {
+    path: "/inventory/stock-counts",
+    rule: { allOf: [PERMISSIONS.STOCK_COUNT_READ] },
+  },
+  {
+    path: "/inventory/transfers",
+    rule: { allOf: [PERMISSIONS.STOCK_TRANSFER_READ] },
+  },
+  {
     path: "/admin/users",
     rule: { allOf: [PERMISSIONS.USER_MANAGE] },
   },
   {
+    path: "/admin/branches",
+    rule: { allOf: [PERMISSIONS.SETTINGS_MANAGE] },
+  },
+  {
+    path: "/admin/shifts",
+    rule: { allOf: [PERMISSIONS.SHIFT_VARIANCE_APPROVE] },
+  },
+  {
     path: "/admin/terminals",
     rule: { allOf: [PERMISSIONS.TERMINAL_READ] },
+  },
+  {
+    path: "/insurance/schemes",
+    rule: { allOf: [PERMISSIONS.INSURANCE_READ] },
+  },
+  {
+    path: "/insurance/batches",
+    rule: { allOf: [PERMISSIONS.INSURANCE_READ] },
+  },
+  {
+    path: "/insurance/payments",
+    rule: { allOf: [PERMISSIONS.INSURANCE_READ] },
+  },
+  {
+    path: "/insurance/reconciliation",
+    rule: { allOf: [PERMISSIONS.INSURANCE_READ] },
+  },
+  {
+    path: "/admin/controlled-drugs",
+    rule: { allOf: [PERMISSIONS.CONTROLLED_DRUGS_READ] },
   },
   {
     path: "/admin/settings",
@@ -302,6 +381,26 @@ const routeAccessRules: Array<{
   {
     path: "/admin/audit",
     rule: { allOf: [PERMISSIONS.AUDIT_READ] },
+  },
+  {
+    path: "/admin/dosage-forms",
+    rule: { allOf: [PERMISSIONS.MEDICINE_READ] },
+  },
+  {
+    path: "/admin/tax-categories",
+    rule: { allOf: [PERMISSIONS.SETTINGS_MANAGE] },
+  },
+  {
+    path: "/admin/login-history",
+    rule: { allOf: [PERMISSIONS.USER_MANAGE] },
+  },
+  {
+    path: "/admin/drug-interactions",
+    rule: { allOf: [PERMISSIONS.MEDICINE_READ] },
+  },
+  {
+    path: "/admin/sync-queue",
+    rule: { allOf: [PERMISSIONS.SETTINGS_MANAGE] },
   },
   {
     path: "/system",

@@ -32,10 +32,6 @@ public class SettingsSeeder implements CommandLineRunner {
 
     @Override
     public void run(String... args) {
-        if (settingsRepository.count() > 0) {
-            return;
-        }
-
         List<Pharmacy> pharmacies = pharmacyRepository.findAll();
         if (pharmacies.isEmpty()) {
             log.info("No pharmacies found; skipping settings seed");
@@ -43,9 +39,28 @@ public class SettingsSeeder implements CommandLineRunner {
         }
 
         for (Pharmacy pharmacy : pharmacies) {
-            createDefaults(pharmacy.getId(), null, pharmacy.getName());
-            log.info("Seeded default settings for pharmacy: {}", pharmacy.getName());
+            if (settingsRepository.findByPharmacyId(pharmacy.getId()).isEmpty()) {
+                createDefaults(pharmacy.getId(), null, pharmacy.getName());
+                log.info("Seeded default settings for pharmacy: {}", pharmacy.getName());
+            } else {
+                ensureNewDefaults(pharmacy.getId());
+            }
         }
+    }
+
+    private void ensureNewDefaults(UUID pharmacyId) {
+        ensure(pharmacyId, SettingKeys.Hardware.CONNECTOR_URL,
+                "http://localhost:9100", "URL of the local hardware connector service");
+        ensure(pharmacyId, SettingKeys.Payment.MPESA_CONSUMER_KEY, "",
+                "Daraja app consumer key (per pharmacy)");
+        ensure(pharmacyId, SettingKeys.Payment.MPESA_CONSUMER_SECRET, "",
+                "Daraja app consumer secret (per pharmacy)");
+        ensure(pharmacyId, SettingKeys.Payment.MPESA_PASSKEY, "",
+                "Lipa na M-Pesa Online passkey (per pharmacy)");
+        ensure(pharmacyId, SettingKeys.Payment.MPESA_SHORTCODE, "174379",
+                "Business shortcode / paybill");
+        ensure(pharmacyId, SettingKeys.Payment.MPESA_ENVIRONMENT, "sandbox",
+                "Daraja environment: sandbox or production");
     }
 
     private void createDefaults(UUID pharmacyId, UUID branchId, String pharmacyName) {
@@ -93,7 +108,7 @@ public class SettingsSeeder implements CommandLineRunner {
                 "Maximum discount percentage allowed");
         seed(pharmacyId, branchId, SettingKeys.Sale.REQUIRE_MANAGER_FOR_VOID, "true",
                 "Require manager approval to void a sale");
-        seed(pharmacyId, branchId, SettingKeys.Sale.ALLOW_CREDIT_SALES, "false",
+        seed(pharmacyId, branchId, SettingKeys.Sale.ALLOW_CREDIT_SALES, "true",
                 "Allow credit sales");
         seed(pharmacyId, branchId, SettingKeys.Sale.ROUNDING_MODE, "HALF_UP",
                 "Rounding mode: UP, DOWN, HALF_UP");
@@ -104,6 +119,16 @@ public class SettingsSeeder implements CommandLineRunner {
                 "Card payments enabled");
         seed(pharmacyId, branchId, SettingKeys.Payment.CASH_ENABLED, "true",
                 "Cash payments enabled");
+        seed(pharmacyId, branchId, SettingKeys.Payment.MPESA_CONSUMER_KEY, "",
+                "Daraja app consumer key (per pharmacy)");
+        seed(pharmacyId, branchId, SettingKeys.Payment.MPESA_CONSUMER_SECRET, "",
+                "Daraja app consumer secret (per pharmacy)");
+        seed(pharmacyId, branchId, SettingKeys.Payment.MPESA_PASSKEY, "",
+                "Lipa na M-Pesa Online passkey (per pharmacy)");
+        seed(pharmacyId, branchId, SettingKeys.Payment.MPESA_SHORTCODE, "174379",
+                "Business shortcode / paybill");
+        seed(pharmacyId, branchId, SettingKeys.Payment.MPESA_ENVIRONMENT, "sandbox",
+                "Daraja environment: sandbox or production");
 
         seed(pharmacyId, branchId, SettingKeys.Shift.AUTO_CLOSE_HOUR, "23",
                 "Hour to auto-close shifts (24h format)");
@@ -133,5 +158,18 @@ public class SettingsSeeder implements CommandLineRunner {
             settings.setBranch(branchRepository.getReferenceById(branchId));
         }
         settingsRepository.save(settings);
+    }
+
+    private void ensure(UUID pharmacyId, String key, String value, String description) {
+        if (settingsRepository.findSetting(key, null, pharmacyId).isPresent()) {
+            return;
+        }
+        Pharmacy pharmacy = pharmacyRepository.getReferenceById(pharmacyId);
+        settingsRepository.save(SystemSettings.builder()
+                .settingKey(key)
+                .settingValue(value)
+                .description(description)
+                .pharmacy(pharmacy)
+                .build());
     }
 }

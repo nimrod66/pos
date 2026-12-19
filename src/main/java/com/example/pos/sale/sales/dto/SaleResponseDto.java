@@ -32,7 +32,9 @@ public class SaleResponseDto {
     private BigDecimal total;
     private BigDecimal refundTotal;
     private BigDecimal paidTotal;
+    private BigDecimal cashTendered;
     private BigDecimal changeDue;
+    private BigDecimal amountOwed;
     private UUID shiftId;
     private UUID prescriptionReferenceId;
     private UUID branchId;
@@ -41,6 +43,7 @@ public class SaleResponseDto {
     private String userName;
     private UUID customerId;
     private String customerName;
+    private String customerKraPin;
     private List<SaleItemResponse> items;
     private List<PaymentResponse> payments;
     private LocalDateTime createdAt;
@@ -66,6 +69,9 @@ public class SaleResponseDto {
         private BigDecimal tax;
         private BigDecimal total;
         private BigDecimal lineTotal;
+        private UUID sellingUnitId;
+        private Integer unitConversion;
+        private Integer originalQuantity;
         private List<BatchAllocationResponse> allocations;
     }
 
@@ -112,7 +118,9 @@ public class SaleResponseDto {
                 .taxTotal(sale.getTax())
                 .total(sale.getTotal())
                 .paidTotal(sale.getPaidTotal())
+                .cashTendered(sale.getCashTendered())
                 .changeDue(sale.getChangeDue())
+                .amountOwed(sale.getAmountOwed())
                 .shiftId(sale.getShift() != null ? sale.getShift().getId() : null)
                 .branchId(sale.getBranch() != null ? sale.getBranch().getId() : null)
                 .branchName(sale.getBranch() != null ? sale.getBranch().getBranchName() : null)

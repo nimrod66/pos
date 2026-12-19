@@ -73,6 +73,17 @@ public class StaffShiftsController {
         return ResponseEntity.ok(ApiResponse.ok(shiftService.toResponse(shift)));
     }
 
+    @GetMapping("/history")
+    @PreAuthorize("hasAuthority('shift.variance.approve')")
+    public ResponseEntity<ApiResponse<List<StaffShiftResponseDto>>> getHistory(
+            @RequestParam(required = false) UUID branchId) {
+        List<StaffShiftResponseDto> response = shiftService.getShiftHistory(branchId)
+                .stream()
+                .map(shiftService::toResponse)
+                .toList();
+        return ResponseEntity.ok(ApiResponse.ok(response));
+    }
+
     @GetMapping("/{id}")
     @PreAuthorize("hasAnyAuthority('shift.open', 'shift.close', 'shift.variance.approve')")
     public ResponseEntity<ApiResponse<StaffShiftResponseDto>> getById(@PathVariable UUID id) {
@@ -95,6 +106,15 @@ public class StaffShiftsController {
             @PathVariable UUID id,
             @RequestBody @Valid UpdateShiftStatusDto dto) {
         StaffShifts shift = shiftService.cancelShift(id, dto);
+        return ResponseEntity.ok(ApiResponse.updated(shiftService.toResponse(shift)));
+    }
+
+    @PatchMapping("/{id}/variance-review")
+    @PreAuthorize("hasAuthority('shift.variance.approve')")
+    public ResponseEntity<ApiResponse<StaffShiftResponseDto>> reviewVariance(
+            @PathVariable UUID id,
+            @RequestBody UpdateShiftStatusDto dto) {
+        StaffShifts shift = shiftService.reviewVariance(id, dto);
         return ResponseEntity.ok(ApiResponse.updated(shiftService.toResponse(shift)));
     }
 }

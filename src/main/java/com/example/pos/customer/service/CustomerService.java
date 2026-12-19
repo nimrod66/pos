@@ -40,7 +40,13 @@ public class CustomerService {
                 .pharmacy(current.pharmacy())
                 .firstName(dto.getFirstName().trim()).lastName(trimToNull(dto.getLastName()))
                 .phoneNumber(trimToNull(dto.getPhoneNumber())).email(normalizeEmail(dto.getEmail()))
-                .address(dto.getAddress()).notes(dto.getNotes()).build();
+                .kraPin(trimToNull(dto.getKraPin()))
+                .address(dto.getAddress()).notes(dto.getNotes())
+                .dateOfBirth(dto.getDateOfBirth())
+                .bloodType(trimToNull(dto.getBloodType()))
+                .allergies(trimToNull(dto.getAllergies()))
+                .medicalHistory(trimToNull(dto.getMedicalHistory()))
+                .build();
         return repo.save(c);
     }
 
@@ -71,8 +77,13 @@ public class CustomerService {
         Customer c = getById(id);
         validateUnique(dto, id);
         c.setFirstName(dto.getFirstName().trim()); c.setLastName(trimToNull(dto.getLastName()));
-        c.setPhoneNumber(trimToNull(dto.getPhoneNumber())); c.setEmail(normalizeEmail(dto.getEmail()));
+        c.setPhoneNumber(trimToNull(dto.getPhoneNumber())); c.setKraPin(trimToNull(dto.getKraPin()));
+        c.setEmail(normalizeEmail(dto.getEmail()));
         c.setAddress(dto.getAddress()); c.setNotes(dto.getNotes());
+        c.setDateOfBirth(dto.getDateOfBirth());
+        c.setBloodType(trimToNull(dto.getBloodType()));
+        c.setAllergies(trimToNull(dto.getAllergies()));
+        c.setMedicalHistory(trimToNull(dto.getMedicalHistory()));
         return repo.save(c);
     }
 

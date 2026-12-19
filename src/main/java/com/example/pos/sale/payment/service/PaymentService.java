@@ -2,6 +2,8 @@ package com.example.pos.sale.payment.service;
 
 import com.example.pos.common.exception.BadRequestException;
 import com.example.pos.common.exception.ResourceNotFoundException;
+import com.example.pos.operations.model.OperationalMetricEvent;
+import com.example.pos.operations.service.OperationalMetricsService;
 import com.example.pos.payment.gateway.PaymentGateway;
 import com.example.pos.payment.gateway.PaymentGatewayFactory;
 import com.example.pos.payment.gateway.PaymentGatewayRequest;
@@ -46,6 +48,8 @@ public class PaymentService {
     private final TerminalConfig terminalConfig;
     private final AuthenticatedUserContext current;
     private final SaleService saleService;
+    private final MpesaSettings mpesaSettings;
+    private final OperationalMetricsService metricsService;
 
     @Value("${mpesa.callback-hmac-key:}")
     private String callbackHmacKey;
@@ -54,22 +58,7 @@ public class PaymentService {
     private int replayWindowSeconds;
 
     @Value("${stripe.webhook-secret:}")
-    private String stripeWebhookSecret; 
-
-    @Value("${mpesa.consumer-key:}")
-    private String mpesaConsumerKey;
-
-    @Value("${mpesa.consumer-secret:}")
-    private String mpesaConsumerSecret;
-
-    @Value("${mpesa.passkey:}")
-    private String mpesaPasskey;
-
-    @Value("${mpesa.callback-url:}")
-    private String mpesaCallbackUrl;
-
-    @Value("${mpesa.environment:sandbox}")
-    private String mpesaEnvironment;
+    private String stripeWebhookSecret;
 
     public PaymentService(PaymentRepository paymentRepository,
                           SalesRepository salesRepository,
@@ -77,7 +66,9 @@ public class PaymentService {
                           SyncService syncService,
                           TerminalConfig terminalConfig,
                           AuthenticatedUserContext current,
-                          SaleService saleService) {
+                          SaleService saleService,
+                          MpesaSettings mpesaSettings,
+                          OperationalMetricsService metricsService) {
         this.paymentRepository = paymentRepository;
         this.salesRepository = salesRepository;
         this.gatewayFactory = gatewayFactory;
@@ -85,6 +76,8 @@ public class PaymentService {
         this.terminalConfig = terminalConfig;
         this.current = current;
         this.saleService = saleService;
+        this.mpesaSettings = mpesaSettings;
+        this.metricsService = metricsService;
     }
 
     public Payment addPayment(PaymentRequestDto dto) {
@@ -114,6 +107,10 @@ public class PaymentService {
         }
 
         PaymentGateway gateway = gatewayFactory.getGateway(payment.getPaymentMethod());
+        long started = System.nanoTime();
+        metricsService.record(OperationalMetricEvent.EventType.PAYMENT,
+                OperationalMetricEvent.EventStatus.ATTEMPTED, payment.getPaymentMethod().name(),
+                "payment-process", terminalConfig.getTerminalId(), payment.getId(), null, null, null);
 
         String email = payment.getSales() != null && payment.getSales().getCustomer() != null
                 ? payment.getSales().getCustomer().getEmail()
@@ -144,6 +141,9 @@ public class PaymentService {
                 payment.setPaymentDate(LocalDateTime.now());
                 saleService.finalizeOnlinePayment(payment.getSales().getId());
             }
+            metricsService.record(OperationalMetricEvent.EventType.PAYMENT,
+                    paymentStatus(response.getStatus()), response.getResponseCode(), "payment-process",
+                    terminalConfig.getTerminalId(), payment.getId(), null, elapsedMs(started), response.getResponseDescription());
         } else {
             boolean uncertain = "PROCESSING_ERROR".equalsIgnoreCase(response.getResponseCode());
             payment.setPaymentStatus(uncertain ? "UNKNOWN" : "FAILED");
@@ -153,6 +153,10 @@ public class PaymentService {
             if (uncertain) {
                 response.setStatus(PaymentGatewayResponse.Status.PENDING.name());
             }
+            metricsService.record(OperationalMetricEvent.EventType.PAYMENT,
+                    uncertain ? OperationalMetricEvent.EventStatus.PENDING : OperationalMetricEvent.EventStatus.FAILED,
+                    response.getResponseCode(), "payment-process", terminalConfig.getTerminalId(),
+                    payment.getId(), null, elapsedMs(started), response.getResponseDescription());
         }
 
         return response;
@@ -222,28 +226,36 @@ public class PaymentService {
             }
         }
 
-        String callbackKey = merchantRequestId + ":" + checkoutRequestId;
-        if (!PROCESSED_CALLBACKS.add(callbackKey)) {
-            log.info("M-Pesa callback already processed: {}", callbackKey);
-            return;
-        }
-
-        if (PROCESSED_CALLBACKS.size() > MAX_PROCESSED_CALLBACKS) {
-            log.warn("M-Pesa callback set is large ({}), clearing old entries", PROCESSED_CALLBACKS.size());
-            PROCESSED_CALLBACKS.clear();
-        }
-
+        // Database is authoritative for deduplication. Use SELECT FOR UPDATE
+        // to serialize concurrent callbacks for the same payment.
         Payment payment = paymentRepository.findByMerchantRequestId(merchantRequestId)
                 .or(() -> paymentRepository.findByCheckoutRequestId(checkoutRequestId))
                 .orElse(null);
 
         if (payment == null) {
             log.warn("No payment found for MPesa MerchantRequestID: {}", merchantRequestId);
+            metricsService.record(OperationalMetricEvent.EventType.PAYMENT,
+                    OperationalMetricEvent.EventStatus.WARNING, "UNMATCHED_MPESA_CALLBACK", "mpesa-callback",
+                    terminalConfig.getTerminalId(), null, null, null,
+                    merchantRequestId + ":" + checkoutRequestId);
             return;
         }
 
+        // Lock the payment row to serialize concurrent callbacks
+        Payment lockedPayment = paymentRepository.findForUpdateById(payment.getId())
+                .orElse(null);
+        if (lockedPayment == null) {
+            log.warn("Payment {} disappeared during callback processing", payment.getId());
+            return;
+        }
+        payment = lockedPayment;
+
         if ("COMPLETED".equals(payment.getPaymentStatus()) || "FAILED".equals(payment.getPaymentStatus())) {
-            log.info("Payment {} already finalized, ignoring callback", payment.getId());
+            log.info("Payment {} already finalized (status={}), ignoring callback",
+                    payment.getId(), payment.getPaymentStatus());
+            metricsService.record(OperationalMetricEvent.EventType.PAYMENT,
+                    OperationalMetricEvent.EventStatus.WARNING, "ALREADY_FINALIZED_CALLBACK", "mpesa-callback",
+                    terminalConfig.getTerminalId(), payment.getId(), null, null, payment.getPaymentStatus());
             return;
         }
 
@@ -261,11 +273,17 @@ public class PaymentService {
                             + ",\"ref\":\"" + merchantRequestId + "\""
                             + ",\"saleId\":" + payment.getSales().getId()
                             + ",\"terminalId\":\"" + terminalConfig.getTerminalId() + "\"}");
+            metricsService.record(OperationalMetricEvent.EventType.PAYMENT,
+                    OperationalMetricEvent.EventStatus.SUCCESS, "MPESA_CALLBACK_COMPLETED", "mpesa-callback",
+                    terminalConfig.getTerminalId(), payment.getId(), null, null, merchantRequestId);
         } else {
             payment.setPaymentStatus("1032".equals(resultCode) ? "CANCELLED" : "FAILED");
             payment.setDescription("M-Pesa failed: " + stkCallback.get("ResultDesc"));
             paymentRepository.saveAndFlush(payment);
             saleService.failOnlinePayment(payment.getSales().getId());
+            metricsService.record(OperationalMetricEvent.EventType.PAYMENT,
+                    OperationalMetricEvent.EventStatus.FAILED, "MPESA_CALLBACK_" + resultCode, "mpesa-callback",
+                    terminalConfig.getTerminalId(), payment.getId(), null, null, String.valueOf(stkCallback.get("ResultDesc")));
         }
     }
 
@@ -277,8 +295,9 @@ public class PaymentService {
             SecretKeySpec spec = new SecretKeySpec(callbackHmacKey.getBytes(StandardCharsets.UTF_8), "HmacSHA256");
             mac.init(spec);
             byte[] hash = mac.doFinal(body.getBytes(StandardCharsets.UTF_8));
-            String computed = Base64.getEncoder().encodeToString(hash);
-            return computed.equals(providedSignature);
+            byte[] expected = Base64.getEncoder().encode(hash);
+            byte[] actual = providedSignature.getBytes(StandardCharsets.UTF_8);
+            return java.security.MessageDigest.isEqual(expected, actual);
         } catch (Exception e) {
             log.error("HMAC validation failed", e);
             return false;
@@ -412,13 +431,10 @@ public class PaymentService {
 
     @Transactional(readOnly = true)
     public Map<String, Object> capabilities() {
-        boolean configured = notBlank(mpesaConsumerKey)
-                && notBlank(mpesaConsumerSecret)
-                && notBlank(mpesaPasskey)
-                && notBlank(mpesaCallbackUrl);
+        MpesaSettings.Config cfg = mpesaSettings.resolve();
         return Map.of(
-                "mpesaStkConfigured", configured,
-                "mpesaEnvironment", mpesaEnvironment,
+                "mpesaStkConfigured", cfg.stkReady(),
+                "mpesaEnvironment", cfg.environment(),
                 "pollingSupported", true);
     }
 
@@ -436,8 +452,15 @@ public class PaymentService {
                 .build();
     }
 
-    private boolean notBlank(String value) {
-        return value != null && !value.isBlank();
+    private long elapsedMs(long started) {
+        return (System.nanoTime() - started) / 1_000_000;
+    }
+
+    private OperationalMetricEvent.EventStatus paymentStatus(String status) {
+        if ("COMPLETED".equalsIgnoreCase(status)) return OperationalMetricEvent.EventStatus.SUCCESS;
+        if ("FAILED".equalsIgnoreCase(status) || "CANCELLED".equalsIgnoreCase(status)) return OperationalMetricEvent.EventStatus.FAILED;
+        if ("PROCESSING".equalsIgnoreCase(status) || "PENDING".equalsIgnoreCase(status)) return OperationalMetricEvent.EventStatus.PENDING;
+        return OperationalMetricEvent.EventStatus.WARNING;
     }
 
     @SuppressWarnings("unchecked")

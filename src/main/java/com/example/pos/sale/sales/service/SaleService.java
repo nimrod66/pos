@@ -8,7 +8,9 @@ import com.example.pos.common.exception.ResourceNotFoundException;
 import com.example.pos.core.branch.model.Branch;
 import com.example.pos.core.pharmacy.model.Pharmacy;
 import com.example.pos.customer.model.Customer;
+import com.example.pos.customer.model.CustomerTransaction;
 import com.example.pos.customer.repository.CustomerRepository;
+import com.example.pos.customer.repository.CustomerTransactionRepository;
 import com.example.pos.inventory.batches.model.MedicineBatches;
 import com.example.pos.inventory.stock.model.Stock;
 import com.example.pos.inventory.stock.repository.StockRepository;
@@ -16,6 +18,10 @@ import com.example.pos.inventory.stockmovements.model.StockMovements;
 import com.example.pos.inventory.stockmovements.repository.StockMovementsRepository;
 import com.example.pos.masterdata.medicine.model.Medicine;
 import com.example.pos.masterdata.tax.model.Tax;
+import com.example.pos.masterdata.units.model.Unit;
+import com.example.pos.masterdata.units.repository.UnitRepository;
+import com.example.pos.pharmacy.regulatory.controlledrugs.model.ControlledDrugs;
+import com.example.pos.pharmacy.regulatory.controlledrugs.repository.ControlledDrugsRepository;
 import com.example.pos.prescriptions.prescriptions.model.Prescriptions;
 import com.example.pos.prescriptions.prescriptions.repository.PrescriptionsRepository;
 import com.example.pos.sale.idempotency.model.IdempotencyKey;
@@ -67,52 +73,65 @@ import java.util.UUID;
 @Transactional
 public class SaleService {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(SaleService.class);
     private static final BigDecimal HUNDRED = new BigDecimal("100");
     private static final String CURRENCY = "KES";
 
     private final SalesRepository salesRepository;
     private final CustomerRepository customerRepository;
+    private final CustomerTransactionRepository customerTransactionRepository;
     private final StockRepository stockRepository;
     private final StockMovementsRepository movementsRepository;
     private final IdempotencyKeyRepository idempotencyRepository;
     private final StaffShiftsRepository shiftsRepository;
     private final PaymentRepository paymentRepository;
     private final PrescriptionsRepository prescriptionsRepository;
+    private final ControlledDrugsRepository controlledDrugsRepository;
+    private final UnitRepository unitRepository;
     private final AuthenticatedUserContext current;
     private final TerminalConfig terminalConfig;
     private final SyncProperties syncProperties;
     private final SyncService syncService;
     private final ObjectMapper objectMapper;
     private final EntityManager entityManager;
+    private final com.example.pos.core.systemsettings.service.SystemSettingsService settingsService;
 
-    public SaleService(SalesRepository salesRepository,
-                       CustomerRepository customerRepository,
-                       StockRepository stockRepository,
-                       StockMovementsRepository movementsRepository,
-                       IdempotencyKeyRepository idempotencyRepository,
-                       StaffShiftsRepository shiftsRepository,
-                       PaymentRepository paymentRepository,
-                       PrescriptionsRepository prescriptionsRepository,
-                       AuthenticatedUserContext current,
+public SaleService(SalesRepository salesRepository,
+                        CustomerRepository customerRepository,
+                        CustomerTransactionRepository customerTransactionRepository,
+                        StockRepository stockRepository,
+                        StockMovementsRepository movementsRepository,
+                        IdempotencyKeyRepository idempotencyRepository,
+                        StaffShiftsRepository shiftsRepository,
+                        PaymentRepository paymentRepository,
+                        PrescriptionsRepository prescriptionsRepository,
+                        ControlledDrugsRepository controlledDrugsRepository,
+                        UnitRepository unitRepository,
+                        AuthenticatedUserContext current,
                        TerminalConfig terminalConfig,
                        SyncProperties syncProperties,
                        SyncService syncService,
                        ObjectMapper objectMapper,
-                       EntityManager entityManager) {
+                       EntityManager entityManager,
+                       com.example.pos.core.systemsettings.service.SystemSettingsService settingsService) {
         this.salesRepository = salesRepository;
         this.customerRepository = customerRepository;
+        this.customerTransactionRepository = customerTransactionRepository;
         this.stockRepository = stockRepository;
         this.movementsRepository = movementsRepository;
         this.idempotencyRepository = idempotencyRepository;
         this.shiftsRepository = shiftsRepository;
         this.paymentRepository = paymentRepository;
         this.prescriptionsRepository = prescriptionsRepository;
+        this.controlledDrugsRepository = controlledDrugsRepository;
+        this.unitRepository = unitRepository;
         this.current = current;
         this.terminalConfig = terminalConfig;
         this.syncProperties = syncProperties;
         this.syncService = syncService;
         this.objectMapper = objectMapper;
         this.entityManager = entityManager;
+        this.settingsService = settingsService;
     }
 
     @Auditable(action = "CREATE_SALE", entity = "Sale")
@@ -170,14 +189,32 @@ public class SaleService {
         BigDecimal subtotal = money(BigDecimal.ZERO);
         BigDecimal taxTotal = money(BigDecimal.ZERO);
         BigDecimal grandTotal = money(BigDecimal.ZERO);
+        BigDecimal discountTotal = money(BigDecimal.ZERO);
+
+        // Batch-fetch all units to avoid N+1 lazy loading on parentUnit hierarchy
+        Map<UUID, Unit> unitMap = new HashMap<>();
+        for (Unit u : unitRepository.findAll()) {
+            unitMap.put(u.getId(), u);
+        }
 
         for (SaleRequestDto.SaleItemDto line : dto.getItems()) {
             if (!lineIds.add(line.getLineId())) {
                 throw new BadRequestException("Each sale line ID must be unique", "DUPLICATE_LINE_ID");
             }
-            if (line.getDiscountRequestId() != null) {
-                throw new BadRequestException("Discount approvals are not available in this release",
-                        "DISCOUNT_NOT_IMPLEMENTED");
+            BigDecimal discountPercent = line.getDiscountPercent() == null
+                    ? BigDecimal.ZERO : line.getDiscountPercent();
+            if (discountPercent.signum() < 0 || discountPercent.compareTo(HUNDRED) > 0) {
+                throw new BadRequestException(
+                        "Line discount must be between 0 and 100 percent", "INVALID_DISCOUNT_PERCENT");
+            }
+            if (discountPercent.signum() > 0) {
+                BigDecimal maxPercent = maxDiscountPercent();
+                if (discountPercent.compareTo(maxPercent) > 0) {
+                    throw new ConflictException(
+                            "Line discounts above " + maxPercent.toPlainString()
+                                    + "% are not allowed at this till",
+                            "DISCOUNT_LIMIT_EXCEEDED");
+                }
             }
 
             int requestedQuantity = exactQuantity(line.getQuantity());
@@ -189,23 +226,28 @@ public class SaleService {
             }
 
             Medicine medicine = stocks.getFirst().getMedicineBatches().getMedicine();
-            validateSellingUnit(line, medicine);
+            validateSellingUnit(line, medicine, unitMap);
             if (medicine.isRequiresPrescription() || medicine.isControlledDrug()) {
                 validatePrescription(medicine, prescription, requestedQuantity, prescriptionAllowance);
                 prescriptionUsed = true;
             }
             validateRequestedBatch(line, stocks);
 
-            int remaining = requestedQuantity;
+            // Determine cumulative conversion factor for quantity conversion
+            int conversionFactor = cumulativeConversionFactor(medicine, line.getSellingUnitId(), unitMap);
+            int baseQuantity = requestedQuantity * conversionFactor;
+
+            BigDecimal unitPrice = requiredPrice(medicine, line.getExpectedUnitPrice(), line.getSellingUnitId(), unitMap);
+            int remaining = baseQuantity;
             for (Stock stock : stocks) {
                 if (remaining == 0) break;
                 int available = stock.getQuantityAvailable() == null ? 0 : stock.getQuantityAvailable();
                 if (available <= 0) continue;
 
                 MedicineBatches batch = stock.getMedicineBatches();
-                BigDecimal unitPrice = requiredPrice(medicine, line.getExpectedUnitPrice());
                 int allocatedQuantity = Math.min(available, remaining);
-                LineAmounts amounts = calculateLineAmounts(unitPrice, allocatedQuantity, medicine.getTax());
+                LineAmounts amounts = calculateLineAmounts(
+                        unitPrice, allocatedQuantity, medicine.getTax(), discountPercent);
 
                 SaleItems saleItem = SaleItems.builder()
                         .sales(sale)
@@ -213,11 +255,14 @@ public class SaleService {
                         .clientLineId(line.getLineId())
                         .quantity(allocatedQuantity)
                         .price(unitPrice)
-                        .discount(money(BigDecimal.ZERO))
+                        .discount(amounts.discount())
                         .taxRate(amounts.taxRate())
                         .taxableAmount(amounts.taxableAmount())
                         .tax(amounts.tax())
                         .total(amounts.total())
+                        .sellingUnitId(line.getSellingUnitId())
+                        .unitConversion(conversionFactor)
+                        .originalQuantity(requestedQuantity)
                         .build();
                 sale.getSaleItems().add(saleItem);
 
@@ -228,11 +273,13 @@ public class SaleService {
                 subtotal = subtotal.add(amounts.taxableAmount());
                 taxTotal = taxTotal.add(amounts.tax());
                 grandTotal = grandTotal.add(amounts.total());
+                discountTotal = discountTotal.add(amounts.discount());
             }
 
             if (remaining > 0) {
                 throw new ConflictException("Insufficient stock. Requested " + requestedQuantity
-                        + " but only " + (requestedQuantity - remaining) + " is available",
+                        + " " + (conversionFactor > 1 ? "selling units (" + baseQuantity + " base units)" : "units")
+                        + " but only " + (baseQuantity - remaining) + " base units are available",
                         "INSUFFICIENT_STOCK");
             }
         }
@@ -240,21 +287,36 @@ public class SaleService {
         subtotal = money(subtotal);
         taxTotal = money(taxTotal);
         grandTotal = money(grandTotal);
+        discountTotal = money(discountTotal);
         PaymentTotals paymentTotals = buildPayments(sale, dto, grandTotal, checkoutAt);
         boolean pendingOnlinePayment = paymentTotals.pendingOnlinePayment();
 
         sale.setSubtotal(subtotal);
-        sale.setDiscountTotal(money(BigDecimal.ZERO));
+        sale.setDiscountTotal(discountTotal);
         sale.setTax(taxTotal);
         sale.setTotal(grandTotal);
         sale.setPaidTotal(paymentTotals.paidTotal());
         sale.setCashTendered(paymentTotals.cashTendered());
         sale.setChangeDue(paymentTotals.changeDue());
+        sale.setAmountOwed(paymentTotals.amountOwed());
         sale.setSaleStatus(pendingOnlinePayment
                 ? Sales.SaleStatus.SUSPENDED : Sales.SaleStatus.COMPLETED);
         sale.setPaymentStatus(pendingOnlinePayment
-                ? Sales.PaymentStatus.IN_PROGRESS : Sales.PaymentStatus.PAID);
+                ? Sales.PaymentStatus.IN_PROGRESS
+                : paymentTotals.amountOwed().signum() > 0
+                        ? Sales.PaymentStatus.NOT_PAID
+                        : Sales.PaymentStatus.PAID);
         sale.setCompletedAt(pendingOnlinePayment ? null : checkoutAt);
+
+        // Simple loyalty accrual: one point per full KES 100 spent.
+        if (!pendingOnlinePayment && customer != null) {
+            int earned = grandTotal.movePointLeft(2).intValue();
+            if (earned > 0) {
+                customer.setLoyaltyPoints(
+                        (customer.getLoyaltyPoints() == null ? 0 : customer.getLoyaltyPoints())
+                                + earned);
+            }
+        }
 
         if (!pendingOnlinePayment) {
             sale.getReceipts().add(Receipts.builder()
@@ -284,6 +346,42 @@ public class SaleService {
         if (prescriptionUsed && !pendingOnlinePayment) {
             prescription.setStatus("DISPENSED");
             prescription.setDispensedAt(checkoutAt);
+        }
+
+        // Auto-record controlled drug dispensing
+        if (!pendingOnlinePayment) {
+            for (StockAllocation allocation : allocations) {
+                Medicine med = allocation.batch().getMedicine();
+                if (med != null && med.isControlledDrug()) {
+                    controlledDrugsRepository.save(ControlledDrugs.builder()
+                            .medicine(med)
+                            .prescriptions(prescription)
+                            .user(cashier)
+                            .quantityDispensed(allocation.quantity())
+                            .medicineBatches(allocation.batch())
+                            .saleItems(null)
+                            .branch(branch)
+                            .build());
+                }
+            }
+        }
+
+        // Record credit sale: update customer balance and create ledger entry
+        if (!pendingOnlinePayment && paymentTotals.amountOwed().signum() > 0 && customer != null) {
+            BigDecimal newBalance = customer.getBalance().add(paymentTotals.amountOwed());
+            customer.setBalance(newBalance);
+            customerRepository.save(customer);
+
+            customerTransactionRepository.save(CustomerTransaction.builder()
+                    .customer(customer)
+                    .sale(saved)
+                    .transactionType(CustomerTransaction.TransactionType.CREDIT_ISSUED.name())
+                    .amount(paymentTotals.amountOwed())
+                    .runningBalance(newBalance)
+                    .description("Credit sale " + saved.getInvoiceNumber())
+                    .reference(saved.getInvoiceNumber())
+                    .recordedBy(cashier)
+                    .build());
         }
 
         key.setResourceId(saved.getId().toString());
@@ -443,6 +541,7 @@ public class SaleService {
                 ? null : detailed.getPrescription().getId());
         dto.setCustomerId(detailed.getCustomer() == null ? null : detailed.getCustomer().getId());
         dto.setCustomerName(customerName(detailed.getCustomer()));
+        dto.setCustomerKraPin(detailed.getCustomer() == null ? null : detailed.getCustomer().getKraPin());
 
         Map<UUID, SaleResponseDto.SaleItemResponse> lines = new LinkedHashMap<>();
         BigDecimal refundTotal = BigDecimal.ZERO;
@@ -467,6 +566,9 @@ public class SaleService {
                             .tax(money(BigDecimal.ZERO))
                             .total(money(BigDecimal.ZERO))
                             .lineTotal(money(BigDecimal.ZERO))
+                            .sellingUnitId(item.getSellingUnitId())
+                            .unitConversion(item.getUnitConversion())
+                            .originalQuantity(item.getOriginalQuantity())
                             .allocations(new ArrayList<>())
                             .build());
             int returnedQuantity = item.getSaleReturnItems().stream()
@@ -533,6 +635,32 @@ public class SaleService {
                 && "SALE".equals(key.getResourceType()) && key.getResourceId() != null) {
             return findDetailedSale(UUID.fromString(key.getResourceId()), branch.getId());
         }
+        if (key.getStatus() == IdempotencyKey.Status.IN_PROGRESS) {
+            // A sale holding this key means the checkout did commit, so the
+            // key was never flipped to COMPLETED (e.g. the process died before
+            // the final update). Repair it and replay the sale instead of
+            // deleting a key the sale still references.
+            Sales linked = key.getSales().stream().findFirst().orElse(null);
+            if (linked != null) {
+                log.warn("Repairing IN_PROGRESS idempotency key {} linked to sale {}",
+                        idempotencyKey, linked.getId());
+                key.setResourceId(linked.getId().toString());
+                key.setStatus(IdempotencyKey.Status.COMPLETED);
+                idempotencyRepository.save(key);
+                return findDetailedSale(linked.getId(), branch.getId());
+            }
+            // Check if the key is stale (created > 1 hour ago).
+            // A checkout should complete within seconds. A stale IN_PROGRESS key
+            // indicates the original transaction rolled back due to a crash.
+            if (key.getCreatedAt() != null
+                    && key.getCreatedAt().isBefore(java.time.LocalDateTime.now().minusHours(1))) {
+                log.warn("Deleting stale IN_PROGRESS idempotency key {} (created {})",
+                        idempotencyKey, key.getCreatedAt());
+                idempotencyRepository.delete(key);
+                idempotencyRepository.flush();
+                return null; // Allow retry
+            }
+        }
         throw new ConflictException("The checkout request is already in progress",
                 "IDEMPOTENCY_IN_PROGRESS");
     }
@@ -590,12 +718,40 @@ public class SaleService {
         return allowance;
     }
 
-    private void validateSellingUnit(SaleRequestDto.SaleItemDto line, Medicine medicine) {
+    private void validateSellingUnit(SaleRequestDto.SaleItemDto line, Medicine medicine, Map<UUID, Unit> unitMap) {
         if (line.getSellingUnitId() == null) return;
-        if (medicine.getUnit() == null || !line.getSellingUnitId().equals(medicine.getUnit().getId())) {
-            throw new BadRequestException("Selling unit does not match the medicine",
-                    "SELLING_UNIT_MISMATCH");
+        UUID sellingUnitId = line.getSellingUnitId();
+        // Accept the medicine's base dispensing unit
+        if (medicine.getUnit() != null && sellingUnitId.equals(medicine.getUnit().getId())) return;
+        // Accept the medicine's buying unit (e.g., strip, box)
+        if (medicine.getBuyingUnit() != null && sellingUnitId.equals(medicine.getBuyingUnit().getId())) return;
+        // Accept any ancestor unit in the hierarchy by walking parent pointers from cache
+        Unit current = unitMap.get(sellingUnitId);
+        while (current != null && current.getParentUnit() != null) {
+            current = unitMap.get(current.getParentUnit().getId());
+            if (current != null && sellingUnitId.equals(current.getId())) return;
         }
+        throw new BadRequestException("Selling unit does not match the medicine or its unit hierarchy",
+                "SELLING_UNIT_MISMATCH");
+    }
+
+    private int cumulativeConversionFactor(Medicine medicine, UUID sellingUnitId, Map<UUID, Unit> unitMap) {
+        if (sellingUnitId == null) return 1;
+        Unit sellingUnit = unitMap.get(sellingUnitId);
+        if (sellingUnit == null) return 1;
+        // Walk from selling unit down to base unit, multiplying conversion factors
+        int total = 1;
+        Unit current = sellingUnit;
+        while (current != null) {
+            total *= current.getConversionFactor() != null ? current.getConversionFactor() : 1;
+            current = current.getParentUnit() != null ? unitMap.get(current.getParentUnit().getId()) : null;
+        }
+        // Divide by base unit's own factor (which is always 1 for the base)
+        Unit base = medicine.getUnit() != null ? unitMap.get(medicine.getUnit().getId()) : null;
+        if (base != null && base.getConversionFactor() != null && base.getConversionFactor() > 0) {
+            total /= base.getConversionFactor();
+        }
+        return total;
     }
 
     private void validateRequestedBatch(SaleRequestDto.SaleItemDto line, List<Stock> stocks) {
@@ -607,30 +763,54 @@ public class SaleService {
         }
     }
 
-    private BigDecimal requiredPrice(Medicine medicine, BigDecimal expectedPrice) {
+    private BigDecimal requiredPrice(Medicine medicine, BigDecimal expectedPrice, UUID sellingUnitId, Map<UUID, Unit> unitMap) {
         if (medicine.getSellingPrice() == null) {
             throw new ConflictException("Medicine " + medicine.getBrandName() + " has no selling price",
                     "SELLING_PRICE_MISSING");
         }
-        BigDecimal currentPrice = money(medicine.getSellingPrice());
-        if (currentPrice.compareTo(money(expectedPrice)) != 0) {
-            throw new ConflictException("The selling price changed to " + currentPrice,
-                    "PRICE_CHANGED");
+        BigDecimal basePrice = money(medicine.getSellingPrice());
+        int conversionFactor = cumulativeConversionFactor(medicine, sellingUnitId, unitMap);
+        if (conversionFactor > 1) {
+            BigDecimal convertedPrice = basePrice.multiply(BigDecimal.valueOf(conversionFactor));
+            if (convertedPrice.compareTo(money(expectedPrice)) != 0) {
+                throw new ConflictException("The selling price changed to " + convertedPrice.toPlainString(),
+                        "PRICE_CHANGED");
+            }
+        } else {
+            if (basePrice.compareTo(money(expectedPrice)) != 0) {
+                throw new ConflictException("The selling price changed to " + basePrice.toPlainString(),
+                        "PRICE_CHANGED");
+            }
         }
-        return currentPrice;
+        return basePrice;
     }
 
-    private LineAmounts calculateLineAmounts(BigDecimal unitPrice, int quantity, Tax taxCategory) {
+    private LineAmounts calculateLineAmounts(BigDecimal unitPrice, int quantity,
+                                             Tax taxCategory, BigDecimal discountPercent) {
         BigDecimal taxRate = taxCategory == null || !taxCategory.isActive()
                 || taxCategory.getTaxRate() == null ? BigDecimal.ZERO : taxCategory.getTaxRate();
         if (taxRate.signum() < 0 || taxRate.compareTo(HUNDRED) > 0) {
             throw new ConflictException("The medicine has an invalid tax rate", "INVALID_TAX_RATE");
         }
-        BigDecimal total = money(unitPrice.multiply(BigDecimal.valueOf(quantity)));
+        BigDecimal gross = money(unitPrice.multiply(BigDecimal.valueOf(quantity)));
+        BigDecimal discount = money(gross.multiply(discountPercent).divide(HUNDRED, 2, RoundingMode.HALF_UP));
+        BigDecimal total = money(gross.subtract(discount));
         BigDecimal tax = taxRate.signum() == 0 ? money(BigDecimal.ZERO)
                 : total.multiply(taxRate)
                 .divide(HUNDRED.add(taxRate), 2, RoundingMode.HALF_UP);
-        return new LineAmounts(taxRate, money(total.subtract(tax)), money(tax), total);
+        return new LineAmounts(taxRate, money(total.subtract(tax)), money(tax), total, discount);
+    }
+
+    private BigDecimal maxDiscountPercent() {
+        String configured = settingsService.resolveSettingValue(
+                "sale.max_discount_percent", current.branchId(), current.pharmacyId(), "20");
+        try {
+            BigDecimal value = new BigDecimal(configured.trim());
+            if (value.signum() < 0) return BigDecimal.ZERO;
+            return value.min(HUNDRED);
+        } catch (NumberFormatException ex) {
+            return new BigDecimal("20");
+        }
     }
 
     private PaymentTotals buildPayments(Sales sale,
@@ -640,6 +820,7 @@ public class SaleService {
         BigDecimal submitted = money(BigDecimal.ZERO);
         BigDecimal paid = money(BigDecimal.ZERO);
         BigDecimal cashApplied = money(BigDecimal.ZERO);
+        BigDecimal creditAmount = money(BigDecimal.ZERO);
         Set<String> manualReferences = new HashSet<>();
         boolean pendingOnlinePayment = false;
 
@@ -672,6 +853,21 @@ public class SaleService {
                             "INVALID_PAYMENT_REFERENCE");
                 }
                 pendingOnlinePayment = true;
+            } else if (method == Payment.PaymentMethod.CREDIT) {
+                String allowCredit = settingsService.resolveSettingValue(
+                        "sale.allow_credit_sales", current.branchId(), current.pharmacyId(), "true");
+                if (!Boolean.parseBoolean(allowCredit)) {
+                    throw new BadRequestException("Credit sales are not enabled",
+                            "CREDIT_SALES_DISABLED");
+                }
+                if (sale.getCustomer() == null) {
+                    throw new BadRequestException("Credit sales require a customer to be selected",
+                            "CREDIT_REQUIRES_CUSTOMER");
+                }
+                if (amount.compareTo(total) > 0) {
+                    throw new BadRequestException("Credit amount cannot exceed the sale total",
+                            "CREDIT_AMOUNT_EXCEEDS_TOTAL");
+                }
             } else if (reference != null) {
                 throw new BadRequestException("Cash payments cannot include a transaction reference",
                         "INVALID_PAYMENT_REFERENCE");
@@ -689,9 +885,12 @@ public class SaleService {
                             ? null : completedAt)
                     .build();
             sale.getPayment().add(payment);
-            submitted = submitted.add(amount);
-            if (method != Payment.PaymentMethod.M_PESA) paid = paid.add(amount);
+            if (method != Payment.PaymentMethod.CREDIT) submitted = submitted.add(amount);
+            if (method != Payment.PaymentMethod.M_PESA && method != Payment.PaymentMethod.CREDIT) {
+                paid = paid.add(amount);
+            }
             if (method == Payment.PaymentMethod.CASH) cashApplied = cashApplied.add(amount);
+            if (method == Payment.PaymentMethod.CREDIT) creditAmount = creditAmount.add(amount);
         }
 
         if (pendingOnlinePayment && dto.getPayments().size() != 1) {
@@ -701,9 +900,26 @@ public class SaleService {
         submitted = money(submitted);
         paid = money(paid);
         cashApplied = money(cashApplied);
-        if (submitted.compareTo(total) != 0) {
+        creditAmount = money(creditAmount);
+
+        BigDecimal amountOwed = money(total.subtract(submitted));
+        if (amountOwed.signum() < 0) {
+            throw new BadRequestException("Total payments exceed the sale total",
+                    "PAYMENTS_EXCEED_TOTAL");
+        }
+
+        if (amountOwed.compareTo(creditAmount) != 0) {
             throw new BadRequestException("Payments must equal the sale total of " + total,
                     "PAYMENT_TOTAL_MISMATCH");
+        }
+        if (creditAmount.signum() > 0) {
+            BigDecimal currentBalance = sale.getCustomer().getBalance() != null
+                    ? sale.getCustomer().getBalance() : BigDecimal.ZERO;
+            BigDecimal limit = sale.getCustomer().getCreditLimit();
+            if (limit != null && currentBalance.add(amountOwed).compareTo(limit) > 0) {
+                throw new BadRequestException("Credit limit exceeded. Current balance: "
+                        + currentBalance + ", limit: " + limit, "CREDIT_LIMIT_EXCEEDED");
+            }
         }
 
         BigDecimal tendered = dto.getCashTendered() == null
@@ -721,7 +937,7 @@ public class SaleService {
                     "INSUFFICIENT_CASH_TENDERED");
         }
         return new PaymentTotals(
-                paid, tendered, money(tendered.subtract(cashApplied)), pendingOnlinePayment);
+                paid, tendered, money(tendered.subtract(cashApplied)), pendingOnlinePayment, amountOwed);
     }
 
     private Payment.PaymentMethod requestPaymentMethod(String value) {
@@ -730,7 +946,8 @@ public class SaleService {
             case "CASH" -> Payment.PaymentMethod.CASH;
             case "MPESA", "MPESA_MANUAL" -> Payment.PaymentMethod.MPESA_MANUAL;
             case "M_PESA", "MPESA_STK" -> Payment.PaymentMethod.M_PESA;
-            default -> throw new BadRequestException("Only CASH, MPESA_MANUAL, and M_PESA are supported",
+            case "CREDIT" -> Payment.PaymentMethod.CREDIT;
+            default -> throw new BadRequestException("Only CASH, MPESA_MANUAL, M_PESA, and CREDIT are supported",
                     "UNSUPPORTED_PAYMENT_METHOD");
         };
     }
@@ -876,12 +1093,14 @@ public class SaleService {
     private record LineAmounts(BigDecimal taxRate,
                                BigDecimal taxableAmount,
                                BigDecimal tax,
-                               BigDecimal total) {
+                               BigDecimal total,
+                               BigDecimal discount) {
     }
 
     private record PaymentTotals(BigDecimal paidTotal,
                                  BigDecimal cashTendered,
                                  BigDecimal changeDue,
-                                 boolean pendingOnlinePayment) {
+                                 boolean pendingOnlinePayment,
+                                 BigDecimal amountOwed) {
     }
 }

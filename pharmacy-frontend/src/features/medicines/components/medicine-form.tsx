@@ -1,13 +1,14 @@
 "use client";
 
 import { zodResolver } from "@hookform/resolvers/zod";
-import { ArrowLeft, Save } from "lucide-react";
+import type { Resolver } from "react-hook-form";
+import { ArrowLeft, Printer, Save } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { useForm } from "react-hook-form";
+import { useForm, useWatch } from "react-hook-form";
 import { z } from "zod";
 
-import { PrimaryButton, SecondaryLink } from "@/components/ui/buttons";
+import { PrimaryButton, SecondaryButton, SecondaryLink } from "@/components/ui/buttons";
 import {
   Field,
   FormError,
@@ -23,6 +24,7 @@ import {
   useWorkspaceQuery,
   workspaceGateway,
 } from "@/features/workspace/gateway/workspace-gateway";
+import { apiRequest } from "@/lib/api-client";
 
 const medicineSchema = z.object({
   sku: z.string().trim().min(2, "Enter a SKU."),
@@ -37,9 +39,12 @@ const medicineSchema = z.object({
   genericName: z.string().trim().min(2, "Enter the generic name."),
   categoryId: z.string().min(1, "Choose a category."),
   unitId: z.string().min(1, "Choose a dispensing unit."),
+  buyingUnitId: z.string().nullable().default(null),
+  packSize: z.number().int().min(1).nullable().default(null),
   manufacturer: z.string().trim().min(2, "Enter the manufacturer."),
   taxCategory: z.enum(["EXEMPT", "VAT_16", "ZERO_RATED"]),
   prescriptionRequired: z.boolean(),
+  controlledDrug: z.boolean(),
   buyingPrice: z
     .string()
     .trim()
@@ -66,15 +71,21 @@ export function MedicineForm({ medicineId }: { medicineId?: string }) {
   const canWrite = usePermission(PERMISSIONS.MEDICINE_WRITE);
   const canSetPrice = usePermission(PERMISSIONS.MEDICINE_PRICE_WRITE);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [labelDialogOpen, setLabelDialogOpen] = useState(false);
+  const [labelTemplate, setLabelTemplate] = useState("STANDARD");
+  const [labelCopies, setLabelCopies] = useState(1);
+  const [labelRendering, setLabelRendering] = useState(false);
+  const [labelResult, setLabelResult] = useState<string | null>(null);
 
   const {
+    control,
     formState: { errors, isSubmitting },
     handleSubmit,
     register,
     getValues,
     setValue,
   } = useForm<MedicineFormValues>({
-    resolver: zodResolver(medicineSchema),
+    resolver: zodResolver(medicineSchema) as Resolver<MedicineFormValues>,
     defaultValues: medicine
       ? {
           sku: medicine.sku,
@@ -83,9 +94,12 @@ export function MedicineForm({ medicineId }: { medicineId?: string }) {
           genericName: medicine.genericName,
           categoryId: medicine.categoryId,
           unitId: medicine.unitId,
+          buyingUnitId: medicine.buyingUnitId ?? null,
+          packSize: medicine.packSize ?? null,
           manufacturer: medicine.manufacturer,
           taxCategory: medicine.taxCategory,
           prescriptionRequired: medicine.prescriptionRequired,
+          controlledDrug: medicine.controlledDrug ?? false,
           buyingPrice: medicine.buyingPrice,
           sellingPrice: medicine.sellingPrice,
           reorderLevel: medicine.reorderLevel,
@@ -98,9 +112,12 @@ export function MedicineForm({ medicineId }: { medicineId?: string }) {
           genericName: "",
           categoryId: categories[0]?.id ?? "",
           unitId: units[0]?.id ?? "",
+          buyingUnitId: null,
+          packSize: null,
           manufacturer: manufacturers[0]?.name ?? "",
           taxCategory: "EXEMPT",
           prescriptionRequired: false,
+          controlledDrug: false,
           buyingPrice: "",
           sellingPrice: "",
           reorderLevel: 10,
@@ -126,6 +143,17 @@ export function MedicineForm({ medicineId }: { medicineId?: string }) {
       if (!selected) setValue("taxCategory", taxCategories[0].code);
     }
   }, [categories, getValues, manufacturers, medicine, setValue, taxCategories, units]);
+
+  const barcodeValue = useWatch({ control, name: "barcode" });
+
+  useEffect(() => {
+    if (medicine) return;
+    const bc = (barcodeValue ?? "").trim();
+    const sku = getValues("sku");
+    if (bc.length >= 4 && !sku) {
+      setValue("sku", bc);
+    }
+  }, [barcodeValue, medicine, getValues, setValue]);
 
   async function onSubmit(values: MedicineFormValues) {
     setSubmitError(null);
@@ -154,6 +182,31 @@ export function MedicineForm({ medicineId }: { medicineId?: string }) {
       setSubmitError(
         getWorkspaceErrorMessage(error, "The medicine could not be saved."),
       );
+    }
+  }
+
+  async function handlePrintLabel() {
+    if (!medicineId) return;
+    setLabelRendering(true);
+    setLabelResult(null);
+    try {
+      const response = await apiRequest<{ rendered: string }>(
+        "/labels/render",
+        {
+          method: "POST",
+          body: {
+            medicineId,
+            templateSize: labelTemplate,
+            copies: labelCopies,
+          },
+        },
+      );
+      setLabelResult(response.data.rendered);
+    } catch (error) {
+      setLabelResult(null);
+      setSubmitError(error instanceof Error ? error.message : "Label print failed");
+    } finally {
+      setLabelRendering(false);
     }
   }
 
@@ -208,12 +261,13 @@ export function MedicineForm({ medicineId }: { medicineId?: string }) {
             <Field label="SKU" required error={errors.sku?.message}>
               <Input autoCapitalize="characters" {...register("sku")} />
             </Field>
-            <Field
-              label="Barcode"
-              error={errors.barcode?.message}
-              hint="Scan the retail pack when available. Supplier product codes are stored separately."
-            >
-              <Input inputMode="numeric" {...register("barcode")} />
+            <Field label="Barcode" error={errors.barcode?.message} hint="Scan the retail pack when available. Supplier product codes are stored separately.">
+              <div className="space-y-2">
+                <div className="rounded bg-[var(--accent-soft)] px-3 py-2 text-xs text-[var(--accent)] flex items-center gap-2">
+                  <span className="font-semibold">Scan barcode:</span>Use a USB/handheld barcode scanner — it types the code directly into this field. Press Enter after each scan. The SKU field will auto-fill from the barcode.
+                </div>
+                <Input inputMode="numeric" {...register("barcode")} placeholder="000000000000" />
+              </div>
             </Field>
             <Field label="Status" required error={errors.status?.message}>
               <Select {...register("status")}>
@@ -244,6 +298,33 @@ export function MedicineForm({ medicineId }: { medicineId?: string }) {
                   </option>
                 ))}
               </Select>
+            </Field>
+            <Field
+              label="Buying unit"
+              hint="Unit used by suppliers (e.g. Box, Strip). Leave blank if same as dispensing."
+              error={errors.buyingUnitId?.message}
+            >
+              <Select {...register("buyingUnitId")}>
+                <option value="">Same as dispensing unit</option>
+                {units.map((unit) => (
+                  <option key={unit.id} value={unit.id}>
+                    {unit.name} ({unit.symbol})
+                  </option>
+                ))}
+              </Select>
+            </Field>
+            <Field
+              label="Pack size"
+              hint="How many dispensing units in one buying unit (e.g. 100 for a box of 100 tablets)."
+              error={errors.packSize?.message}
+            >
+              <Input
+                type="number"
+                min={1}
+                step={1}
+                placeholder="e.g. 100"
+                {...register("packSize", { valueAsNumber: true })}
+              />
             </Field>
             <Field label="Tax category" required error={errors.taxCategory?.message}>
               <Select {...register("taxCategory")}>
@@ -287,16 +368,69 @@ export function MedicineForm({ medicineId }: { medicineId?: string }) {
               </span>
             </span>
           </label>
+          <label className="mt-3 flex items-start gap-3 text-sm">
+            <input
+              type="checkbox"
+              className="mt-0.5 size-4 accent-[var(--brand)]"
+              {...register("controlledDrug")}
+            />
+            <span>
+              <span className="block font-medium">Controlled drug</span>
+              <span className="mt-0.5 block text-xs text-[var(--text-muted)]">
+                Dispensing is recorded in the controlled drugs register.
+              </span>
+            </span>
+          </label>
         </section>
 
         <div className="flex flex-wrap justify-end gap-2">
           <SecondaryLink href="/medicines">Cancel</SecondaryLink>
+          {medicineId ? (
+            <SecondaryButton type="button" onClick={() => setLabelDialogOpen(true)}>
+              <Printer aria-hidden="true" size={17} />
+              Print label
+            </SecondaryButton>
+          ) : null}
           <PrimaryButton type="submit" disabled={isSubmitting}>
             <Save aria-hidden="true" size={17} />
             {medicine ? "Save changes" : "Add medicine"}
           </PrimaryButton>
         </div>
       </form>
+
+      {labelDialogOpen ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4">
+          <div role="dialog" aria-modal="true" aria-label="Print medicine label" className="w-full max-w-md rounded-md border border-[var(--border)] bg-white p-5 shadow-xl">
+            <h2 className="text-base font-semibold">Print label for {medicine?.brandName}</h2>
+            <div className="mt-4 grid gap-4 sm:grid-cols-2">
+              <Field label="Label size">
+                <Select value={labelTemplate} onChange={(e) => setLabelTemplate(e.target.value)}>
+                  <option value="SMALL">Small (25x15mm)</option>
+                  <option value="STANDARD">Standard (50x25mm)</option>
+                  <option value="LARGE">Large (75x50mm)</option>
+                  <option value="SHELF">Shelf (100x30mm)</option>
+                </Select>
+              </Field>
+              <Field label="Copies">
+                <Input type="number" min={1} max={50} value={labelCopies} onChange={(e) => setLabelCopies(Number(e.target.value))} />
+              </Field>
+            </div>
+            {labelResult ? (
+              <div className="mt-4 rounded-md bg-[var(--surface-muted)] p-3">
+                <p className="text-xs font-semibold text-[var(--text-muted)]">Rendered label (ZPL/TSPL):</p>
+                <pre className="mt-1 max-h-40 overflow-auto font-mono text-xs text-[var(--text)]">{labelResult}</pre>
+              </div>
+            ) : null}
+            <div className="mt-4 flex justify-end gap-2">
+              <SecondaryButton type="button" onClick={() => { setLabelDialogOpen(false); setLabelResult(null); }}>Close</SecondaryButton>
+              <PrimaryButton type="button" onClick={() => void handlePrintLabel()} disabled={labelRendering}>
+                <Printer aria-hidden="true" size={17} />
+                {labelRendering ? "Rendering..." : "Render label"}
+              </PrimaryButton>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

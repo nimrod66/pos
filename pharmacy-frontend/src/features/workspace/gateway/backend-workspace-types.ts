@@ -17,6 +17,9 @@ export interface BackendUnit {
   id: string;
   unitName: string;
   unitAbbreviation: string;
+  parentUnitId: string | null;
+  parentUnitName: string | null;
+  conversionFactor: number | null;
 }
 
 export interface BackendManufacturer {
@@ -72,6 +75,9 @@ export interface BackendMedicine {
   categoryName: string | null;
   unitId: string;
   unitName: string | null;
+  buyingUnitId: string | null;
+  buyingUnitName: string | null;
+  packSize: number | null;
   taxId: string;
   taxName: string | null;
   requiresPrescription: boolean;
@@ -97,6 +103,7 @@ export interface BackendStock {
   quantityAvailable: number;
   quantityQuarantined: number;
   reorderLevel: number;
+  shelfLocation: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -200,7 +207,12 @@ export interface BackendSale {
   taxTotal: number;
   total: number;
   refundTotal: number;
+  paidTotal: number;
+  amountOwed?: number | null;
+  cashTendered: number | null;
+  changeDue: number | null;
   shiftId: string;
+  customerKraPin: string | null;
   userName: string;
   items: BackendSaleItem[];
   payments: BackendPayment[];
@@ -257,6 +269,8 @@ export interface BackendUser {
   lastName: string;
   phoneNumber: string;
   status: string;
+  branchId?: string | null;
+  branchName?: string | null;
   roles?: Array<{ roleName?: string }> | string[];
   createdAt: string;
 }
@@ -298,10 +312,10 @@ export interface BackendDashboardReport {
   branchId: string | null;
   pharmacyWide: boolean;
   date: string;
-  completedSalesCount: number;
-  grossSales: number;
-  refunds: number;
-  netSales: number;
+  completedSalesCount: number | null;
+  grossSales: number | null;
+  refunds: number | null;
+  netSales: number | null;
   lowStockCount: number;
   totalStockItems: number;
   nearExpiryCount: number;

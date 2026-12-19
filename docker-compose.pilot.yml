@@ -26,12 +26,15 @@ services:
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/pharmacy_pos
       SPRING_DATASOURCE_USERNAME: pharmacy_pos
       SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
-      POS_ALLOWED_ORIGINS: http://localhost:${FRONTEND_PORT:-3000},http://127.0.0.1:${FRONTEND_PORT:-3000}
+      POS_ALLOWED_ORIGINS: ${POS_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
       POS_SESSION_COOKIE_SECURE: "false"
       POS_SESSION_COOKIE_SAME_SITE: strict
       POS_SESSION_IDLE_TIMEOUT: 30m
       POS_SESSION_ABSOLUTE_TIMEOUT: 12h
       POS_SEED_DEMO_ENABLED: ${POS_SEED_DEMO_ENABLED:-true}
+      POS_BOOTSTRAP_ADMIN_EMAIL: ${POS_BOOTSTRAP_ADMIN_EMAIL:-}
+      POS_BOOTSTRAP_ADMIN_PASSWORD: ${POS_BOOTSTRAP_ADMIN_PASSWORD:-}
+      POS_PHARMACY_NAME: ${POS_PHARMACY_NAME:-}
       POS_SYNC_MODE: local
       POS_FEATURES_FISCAL: "false"
       POS_FISCAL_ENABLED: "false"
@@ -55,6 +58,7 @@ services:
     volumes:
       - pos_data:/app/pos-data
       - connectors_data:/connectors
+      - backup_data:/app/backups
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:9090/actuator/health"]
       interval: 15s
@@ -91,3 +95,4 @@ volumes:
   postgres_data:
   pos_data:
   connectors_data:
+  backup_data:

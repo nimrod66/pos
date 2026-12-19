@@ -13,6 +13,7 @@ import {
   multiplyMoney,
 } from "@/features/workspace/lib/money";
 import { availableBatches } from "@/features/workspace/lib/workspace-helpers";
+import { calculateCheckoutPayments, checkoutLineCents } from "@/features/workspace/lib/checkout-payments";
 import type {
   CheckoutInput,
   MedicineInput,
@@ -27,6 +28,7 @@ import type {
   SupplierInput,
 } from "@/features/workspace/types";
 import { DEMO_AUTH_ENABLED } from "@/lib/api-config";
+import { uuid } from "../../../lib/uuid";
 
 export class WorkspaceError extends Error {
   constructor(
@@ -100,7 +102,7 @@ const legacyJobTitleMap: Record<LegacyStaffRole, string> = {
 };
 
 function id(prefix: string) {
-  return `${prefix}-${crypto.randomUUID()}`;
+  return `${prefix}-${uuid()}`;
 }
 
 function now() {
@@ -144,7 +146,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
         const medicineId = id("med");
         set({
           medicines: [
-            { ...input, id: medicineId, createdAt: now() },
+            { ...input, id: medicineId, buyingUnitName: null, createdAt: now() },
             ...state.medicines,
           ],
         });
@@ -314,13 +316,10 @@ export const useWorkspaceStore = create<WorkspaceState>()(
         const supplier = state.suppliers.find(
           (candidate) => candidate.id === input.supplierId,
         );
-        const medicine = state.medicines.find(
-          (candidate) => candidate.id === input.medicineId,
-        );
-        if (!supplier || !medicine) {
+        if (!supplier) {
           throw new WorkspaceError(
             "RESOURCE_NOT_FOUND",
-            "The selected supplier or medicine is unavailable.",
+            "The selected supplier is unavailable.",
           );
         }
         if (supplier.status !== "ACTIVE") {
@@ -329,52 +328,101 @@ export const useWorkspaceStore = create<WorkspaceState>()(
             "The selected supplier is archived.",
           );
         }
-        if (medicine.status !== "ACTIVE") {
-          throw new WorkspaceError(
-            "RESOURCE_INACTIVE",
-            "The selected medicine is archived.",
-          );
-        }
-        if (input.quantity <= 0) {
-          throw new WorkspaceError(
-            "VALIDATION_FAILED",
-            "Received quantity must be greater than zero.",
-          );
-        }
-
-        const grnNumber = documentNumber("GRN", state.grnSequence);
-        const receivedAt = now();
-        const existingBatch = state.batches.find(
-          (batch) =>
-            batch.medicineId === input.medicineId &&
-            batch.batchNumber.toLowerCase() === input.batchNumber.toLowerCase(),
-        );
-        const batchId = existingBatch?.id ?? id("batch");
-        const batches = existingBatch
-          ? state.batches.map((batch) =>
-              batch.id === existingBatch.id
-                ? {
-                    ...batch,
-                    expiryDate: input.expiryDate,
-                    quantity: batch.quantity + input.quantity,
-                    supplierId: input.supplierId,
-                    unitCost: input.unitCost,
-                  }
-                : batch,
-            )
+        const lines = input.lines?.length
+          ? input.lines
           : [
               {
-                id: batchId,
                 medicineId: input.medicineId,
-                supplierId: input.supplierId,
                 batchNumber: input.batchNumber,
                 expiryDate: input.expiryDate,
                 quantity: input.quantity,
                 unitCost: input.unitCost,
-                receivedAt,
               },
-              ...state.batches,
             ];
+        for (const line of lines) {
+          const medicine = state.medicines.find(
+            (candidate) => candidate.id === line.medicineId,
+          );
+          if (!medicine) {
+            throw new WorkspaceError(
+              "RESOURCE_NOT_FOUND",
+              "One of the selected medicines is unavailable.",
+            );
+          }
+          if (medicine.status !== "ACTIVE") {
+            throw new WorkspaceError(
+              "RESOURCE_INACTIVE",
+              "One of the selected medicines is archived.",
+            );
+          }
+          if (line.quantity <= 0) {
+            throw new WorkspaceError(
+              "VALIDATION_FAILED",
+              "Received quantity must be greater than zero.",
+            );
+          }
+        }
+
+        const grnNumber = documentNumber("GRN", state.grnSequence);
+        const receivedAt = now();
+        let batches = state.batches;
+        let movements = state.movements;
+        let totalCost = "0.00";
+        for (const line of lines) {
+          const existingBatch = batches.find(
+            (batch) =>
+              batch.medicineId === line.medicineId &&
+              batch.batchNumber.toLowerCase() === line.batchNumber.toLowerCase(),
+          );
+          let batchId: string;
+          if (existingBatch) {
+            batchId = existingBatch.id;
+            batches = batches.map((batch) =>
+              batch.id === existingBatch.id
+                ? {
+                    ...batch,
+                    expiryDate: line.expiryDate,
+                    quantity: batch.quantity + line.quantity,
+                    supplierId: input.supplierId,
+                    unitCost: line.unitCost,
+                  }
+                : batch,
+            );
+          } else {
+            batchId = id("batch");
+            batches = [
+              {
+                id: batchId,
+                medicineId: line.medicineId,
+                supplierId: input.supplierId,
+                batchNumber: line.batchNumber,
+                expiryDate: line.expiryDate,
+                quantity: line.quantity,
+                unitCost: line.unitCost,
+                receivedAt,
+                shelfLocation: null,
+              },
+              ...batches,
+            ];
+          }
+          totalCost = addMoney(
+            totalCost,
+            multiplyMoney(line.unitCost, line.quantity),
+          );
+          movements = [
+            {
+              id: id("movement"),
+              medicineId: line.medicineId,
+              batchId,
+              type: "PURCHASE" as const,
+              quantityDelta: line.quantity,
+              reference: grnNumber,
+              actor,
+              occurredAt: receivedAt,
+            },
+            ...movements,
+          ];
+        }
 
         set({
           batches,
@@ -384,25 +432,13 @@ export const useWorkspaceStore = create<WorkspaceState>()(
               number: grnNumber,
               supplierId: input.supplierId,
               receivedAt,
-              totalCost: multiplyMoney(input.unitCost, input.quantity),
-              itemCount: 1,
+              totalCost,
+              itemCount: lines.length,
             },
             ...state.goodsReceipts,
           ],
           grnSequence: state.grnSequence + 1,
-          movements: [
-            {
-              id: id("movement"),
-              medicineId: input.medicineId,
-              batchId,
-              type: "PURCHASE",
-              quantityDelta: input.quantity,
-              reference: grnNumber,
-              actor,
-              occurredAt: receivedAt,
-            },
-            ...state.movements,
-          ],
+          movements,
         });
         return grnNumber;
       },
@@ -478,13 +514,12 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           return completedSaleId;
         }
         const shift = state.shifts.find(
-          (candidate) => candidate.id === state.currentShiftId,
+          (candidate) => candidate.id === (input.origin?.shiftId ?? state.currentShiftId),
         );
         if (!shift || shift.status !== "OPEN") {
-          throw new WorkspaceError(
-            "SHIFT_NOT_OPEN",
-            "Open a cashier shift before checkout.",
-          );
+          throw new WorkspaceError("SHIFT_NOT_OPEN", input.origin
+            ? "The original shift is closed. Reconcile the queued sale with your manager."
+            : "Open a cashier shift before checkout.");
         }
         if (input.items.length === 0) {
           throw new WorkspaceError("EMPTY_CART", "Add at least one item.");
@@ -561,11 +596,14 @@ export const useWorkspaceStore = create<WorkspaceState>()(
             );
           }
 
-          const lineTotal = multiplyMoney(
-            medicine.sellingPrice,
-            requestedItem.quantity,
+          const unitPrice = multiplyMoney(medicine.sellingPrice, requestedItem.unitConversion ?? 1);
+          if (requestedItem.expectedUnitPrice !== undefined &&
+              moneyToCents(requestedItem.expectedUnitPrice) !== moneyToCents(unitPrice)) {
+            throw new WorkspaceError("PRICE_CHANGED", `The selling price of ${medicine.brandName} has changed.`);
+          }
+          const lineCents = checkoutLineCents(
+            moneyToCents(unitPrice), requestedItem.quantity, requestedItem.discountPercent,
           );
-          const lineCents = moneyToCents(lineTotal);
           const lineTax =
             medicine.taxCategory === "VAT_16"
               ? Math.round((lineCents * 16) / 116)
@@ -578,13 +616,15 @@ export const useWorkspaceStore = create<WorkspaceState>()(
             medicineName: medicine.brandName,
             quantity: requestedItem.quantity,
             returnedQuantity: 0,
-            unitPrice: medicine.sellingPrice,
-            lineTotal,
+            unitPrice,
+            lineTotal: centsToMoney(lineCents),
             allocations,
           });
         }
 
         const total = centsToMoney(totalCents);
+        const tender = calculateCheckoutPayments(totalCents, input);
+        if (tender.error !== null) throw new WorkspaceError("INVALID_PAYMENT", tender.error);
         const saleId = id("sale");
         const sale: Sale = {
           id: saleId,
@@ -594,32 +634,21 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           cashierName: input.cashierName,
           status: "COMPLETED",
           items: saleItems,
-          payments: [
-            {
-              method: input.paymentMethod,
-              amount: total,
-              reference:
-                input.paymentMethod === "MPESA"
-                  ? input.mpesaReference.trim().toUpperCase()
-                  : null,
-            },
-          ],
+          payments: tender.payments,
           subtotal: centsToMoney(totalCents - taxCents),
           taxTotal: centsToMoney(taxCents),
           total,
           refundTotal: "0.00",
+          cashTendered: tender.cashTendered,
+          changeDue: tender.changeDue,
+          amountOwed: addMoney(...tender.payments.filter((p) => p.method === "CREDIT").map((p) => p.amount)),
           idempotencyKey: input.idempotencyKey,
         };
         const updatedShift = {
           ...shift,
-          cashSales:
-            input.paymentMethod === "CASH"
-              ? addMoney(shift.cashSales, total)
-              : shift.cashSales,
-          mpesaSales:
-            input.paymentMethod === "MPESA"
-              ? addMoney(shift.mpesaSales, total)
-              : shift.mpesaSales,
+          cashSales: addMoney(shift.cashSales, centsToMoney(tender.cashCents)),
+          mpesaSales: addMoney(shift.mpesaSales, ...tender.payments
+            .filter((payment) => payment.method === "MPESA").map((payment) => payment.amount)),
         };
         updatedShift.expectedCash = expectedCash(updatedShift);
 

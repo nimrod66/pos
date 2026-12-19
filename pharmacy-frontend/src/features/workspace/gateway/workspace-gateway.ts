@@ -3,6 +3,7 @@
 import { useSyncExternalStore } from "react";
 
 import { useAuthStore } from "@/features/auth/store/auth-store";
+import { belongsToCashier } from "@/features/pos/store/offline-sales";
 import type { WorkspaceSeed } from "@/features/workspace/data/seed-workspace";
 import {
   useWorkspaceStore,
@@ -15,10 +16,16 @@ import type {
   MedicineInput,
   PaymentCapabilities,
   PharmacySettings,
+  PluRow,
   PosLookupItem,
+  ProfitReport,
   ReceiveStockInput,
+  ReorderSuggestionReport,
   ReturnInput,
   SalesReport,
+  SlowStockReport,
+  FinancialSummary,
+  SupplierPriceComparison,
   StaffInput,
   StaffUser,
   Supplier,
@@ -116,7 +123,13 @@ export interface WorkspaceGateway {
   getDashboardReport(date?: string): Promise<DashboardReport>;
   getInventoryReport(asOf?: string): Promise<InventoryReport>;
   getPaymentCapabilities(): Promise<PaymentCapabilities>;
+  getPluReport(from?: string, to?: string): Promise<PluRow[]>;
   getSalesReport(from: string, to: string): Promise<SalesReport>;
+  getFinancialSummary(from: string, to: string): Promise<FinancialSummary>;
+  getProfitReport(from: string, to: string): Promise<ProfitReport>;
+  getSlowStockReport(): Promise<SlowStockReport>;
+  getReorderSuggestionReport(): Promise<ReorderSuggestionReport>;
+  getSupplierPriceComparison(): Promise<SupplierPriceComparison[]>;
   hydrate(): Promise<void>;
   lookupPos(query: string): Promise<PosLookupItem[]>;
   openShift(openingFloat: string): Promise<string>;
@@ -160,9 +173,16 @@ class PreviewWorkspaceGateway implements WorkspaceGateway {
   }
 
   async completeSale(input: CheckoutInput) {
+    const actor = previewActor();
+    if (input.origin && !belongsToCashier(input.origin, {
+      cashierId: actor.id,
+      branchId: actor.activeBranch.id,
+    })) {
+      throw new WorkspaceError("CHECKOUT_ORIGIN_MISMATCH", "This sale belongs to another cashier or branch.");
+    }
     return useWorkspaceStore.getState().completeSale({
       ...input,
-      cashierName: previewActor().displayName,
+      cashierName: actor.displayName,
     });
   }
 
@@ -217,6 +237,10 @@ class PreviewWorkspaceGateway implements WorkspaceGateway {
       mpesaStkConfigured: true,
       pollingSupported: true,
     };
+  }
+
+  async getPluReport() {
+    return [];
   }
 
   async getSalesReport(from: string, to: string) {
@@ -278,6 +302,44 @@ class PreviewWorkspaceGateway implements WorkspaceGateway {
         .slice(0, 6)
         .map((product) => ({ ...product, netRevenue: money(product.netRevenue) })),
     };
+  }
+
+  async getFinancialSummary(from: string, to: string) {
+    return {
+      branchId: null,
+      pharmacyWide: false,
+      from,
+      to,
+      grossSales: "0.00",
+      salesReturns: "0.00",
+      netSales: "0.00",
+      totalCostOfGoodsSold: "0.00",
+      grossProfit: "0.00",
+      grossMarginPercent: 0,
+      totalExpenses: "0.00",
+      expensesByCategory: [],
+      netProfit: "0.00",
+      netProfitMarginPercent: 0,
+      cashCollected: "0.00",
+      mpesaCollected: "0.00",
+      creditCollected: "0.00",
+    };
+  }
+
+  async getProfitReport(from: string, to: string): Promise<ProfitReport> {
+    return { from, to, totalRevenue: "0.00", totalCostOfGoodsSold: "0.00", grossProfit: "0.00", grossMarginPercent: 0, medicineBreakdown: [] };
+  }
+
+  async getSlowStockReport(): Promise<SlowStockReport> {
+    return { asOf: "", totalItems: 0, slowMovingCount: 0, deadStockCount: 0, slowMovingValue: "0.00", deadStockValue: "0.00", items: [] };
+  }
+
+  async getReorderSuggestionReport(): Promise<ReorderSuggestionReport> {
+    return { branchId: "", totalMedicines: 0, needReorder: 0, items: [] };
+  }
+
+  async getSupplierPriceComparison(): Promise<SupplierPriceComparison[]> {
+    return [];
   }
 
   async hydrate() {

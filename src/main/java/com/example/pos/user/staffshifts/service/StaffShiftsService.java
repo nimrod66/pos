@@ -6,6 +6,10 @@ import com.example.pos.common.exception.ConflictException;
 import com.example.pos.common.exception.ForbiddenException;
 import com.example.pos.common.exception.ResourceNotFoundException;
 import com.example.pos.core.branch.model.Branch;
+import com.example.pos.core.systemsettings.SettingKeys;
+import com.example.pos.core.systemsettings.repository.SystemSettingsRepository;
+import com.example.pos.notification.model.Notification;
+import com.example.pos.core.branch.repository.BranchRepository;
 import com.example.pos.finance.cashdrawers.model.CashDrawers;
 import com.example.pos.finance.cashdrawers.repository.CashDrawersRepository;
 import com.example.pos.finance.cashtransactions.repository.CashTransactionsRepository;
@@ -18,6 +22,9 @@ import com.example.pos.user.staffshifts.dto.UpdateShiftStatusDto;
 import com.example.pos.user.staffshifts.model.StaffShifts;
 import com.example.pos.user.staffshifts.repository.StaffShiftsRepository;
 import com.example.pos.user.users.model.User;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -32,21 +39,32 @@ import java.util.UUID;
 @Transactional
 public class StaffShiftsService {
 
+    private static final Logger log = LoggerFactory.getLogger(StaffShiftsService.class);
+
     private final StaffShiftsRepository shiftRepository;
     private final CashDrawersRepository drawerRepository;
     private final PaymentRepository paymentRepository;
     private final CashTransactionsRepository cashTransactionsRepository;
+    private final BranchRepository branchRepository;
+    private final com.example.pos.notification.repository.NotificationRepository notificationRepository;
+    private final SystemSettingsRepository settingsRepository;
     private final AuthenticatedUserContext current;
 
     public StaffShiftsService(StaffShiftsRepository shiftRepository,
                               CashDrawersRepository drawerRepository,
                               PaymentRepository paymentRepository,
                               CashTransactionsRepository cashTransactionsRepository,
+                              BranchRepository branchRepository,
+                              com.example.pos.notification.repository.NotificationRepository notificationRepository,
+                              SystemSettingsRepository settingsRepository,
                               AuthenticatedUserContext current) {
         this.shiftRepository = shiftRepository;
         this.drawerRepository = drawerRepository;
         this.paymentRepository = paymentRepository;
         this.cashTransactionsRepository = cashTransactionsRepository;
+        this.branchRepository = branchRepository;
+        this.notificationRepository = notificationRepository;
+        this.settingsRepository = settingsRepository;
         this.current = current;
     }
 
@@ -86,6 +104,11 @@ public class StaffShiftsService {
                     .openingTime(LocalTime.now())
                     .status("OPEN")
                     .build());
+            notifyBranch(branch.getId(), Notification.Type.SHIFT_REMINDER,
+                    "Shift opened",
+                    user.getFirstName() + " " + user.getLastName()
+                            + " opened a till at " + branch.getBranchName()
+                            + " (float KES " + openingFloat.toPlainString() + ").");
             return shift;
         } catch (DataIntegrityViolationException exception) {
             throw new ConflictException("User already has an active shift", "SHIFT_ALREADY_OPEN");
@@ -121,7 +144,20 @@ public class StaffShiftsService {
         shift.setStatus(StaffShifts.Status.CLOSED);
         shift.setShiftEndTime(now);
         appendRemarks(shift, dto.getRemarks());
-        return shiftRepository.save(shift);
+        StaffShifts saved = shiftRepository.save(shift);
+
+        BigDecimal variance = drawer.getVariance() == null ? BigDecimal.ZERO : drawer.getVariance();
+        boolean hasVariance = variance.abs().compareTo(BigDecimal.valueOf(0.01)) > 0;
+        notifyBranch(shift.getBranch().getId(),
+                hasVariance ? Notification.Type.SYSTEM_ALERT : Notification.Type.SHIFT_REMINDER,
+                hasVariance ? "Shift closed with cash variance" : "Shift closed",
+                shift.getUser().getFirstName() + " " + shift.getUser().getLastName()
+                        + " closed their till at " + shift.getBranch().getBranchName()
+                        + ". Expected KES " + expected.toPlainString()
+                        + ", counted KES " + dto.getActualCash().toPlainString()
+                        + (hasVariance ? ", variance KES " + variance.toPlainString() + "."
+                                       : " - reconciled."));
+        return saved;
     }
 
     @Auditable(action = "CANCEL_SHIFT", entity = "StaffShift")
@@ -143,6 +179,24 @@ public class StaffShiftsService {
                     drawer.setStatus("CANCELLED");
                     drawerRepository.save(drawer);
                 });
+        return shiftRepository.save(shift);
+    }
+
+    /** Owner sign-off on a closed shift's cash variance - appends a review note. */
+    public StaffShifts reviewVariance(UUID id, UpdateShiftStatusDto dto) {
+        if (!current.hasAuthority(PermissionCodes.SHIFT_VARIANCE_APPROVE)) {
+            throw new ForbiddenException(
+                    "Reviewing variances requires the variance approval permission");
+        }
+        StaffShifts shift = getBranchShiftForUpdate(id);
+        if (shift.getStatus() == StaffShifts.Status.ACTIVE) {
+            throw new BadRequestException(
+                    "Variances can only be reviewed after the shift is closed",
+                    "SHIFT_NOT_CLOSED");
+        }
+        appendRemarks(shift, "Variance reviewed"
+                + (trimToNull(dto.getRemarks()) == null ? "" : ": " + trimToNull(dto.getRemarks())));
+        shift.setStatus(StaffShifts.Status.REVIEWED);
         return shiftRepository.save(shift);
     }
 
@@ -172,6 +226,30 @@ public class StaffShiftsService {
                 .filter(shift -> current.hasAuthority(PermissionCodes.SHIFT_VARIANCE_APPROVE)
                         || shift.getUser().getId().equals(current.userId()))
                 .toList();
+    }
+
+    /**
+     * Reconciliation view for owners: the most recent shifts across every
+     * branch of the pharmacy, or one specific branch. Requires variance
+     * approval permission.
+     */
+    @Transactional(readOnly = true)
+    public List<StaffShifts> getShiftHistory(UUID branchId) {
+        if (!current.hasAuthority(PermissionCodes.SHIFT_VARIANCE_APPROVE)) {
+            throw new ForbiddenException(
+                    "Shift reconciliation requires the variance approval permission");
+        }
+        UUID pharmacyId = current.pharmacy().getId();
+        if (branchId != null) {
+            Branch branch = branchRepository.findById(branchId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Branch", branchId));
+            if (branch.getPharmacy() == null
+                    || !pharmacyId.equals(branch.getPharmacy().getId())) {
+                throw new ForbiddenException("That branch belongs to another pharmacy");
+            }
+            return shiftRepository.findHistoryForBranch(pharmacyId, branchId);
+        }
+        return shiftRepository.findHistoryForPharmacy(pharmacyId);
     }
 
     @Transactional(readOnly = true)
@@ -220,6 +298,70 @@ public class StaffShiftsService {
                 variance);
     }
 
+    /**
+     * Auto-close shifts that have been open past the configured hour.
+     * Runs every 5 minutes. Reads shift.auto_close_hour from system settings directly.
+     */
+    @Scheduled(fixedRate = 300000, initialDelay = 60000)
+    @Transactional
+    public void autoCloseExpiredShifts() {
+        int closeHour;
+        try {
+            String value = settingsRepository.findGlobalValue(SettingKeys.Shift.AUTO_CLOSE_HOUR)
+                    .orElse("23");
+            closeHour = Integer.parseInt(value);
+        } catch (Exception e) {
+            closeHour = 23;
+        }
+        LocalTime threshold = LocalTime.of(closeHour, 0);
+        LocalDateTime now = LocalDateTime.now();
+
+        List<StaffShifts> activeShifts = shiftRepository.findByStatus(StaffShifts.Status.ACTIVE);
+        for (StaffShifts shift : activeShifts) {
+            if (shift.getShiftStartTime() == null) continue;
+            LocalTime openedTime = shift.getShiftStartTime().toLocalTime();
+            boolean pastThreshold = openedTime.isBefore(threshold) && now.toLocalTime().isAfter(threshold);
+            boolean openPastMidnight = openedTime.isAfter(threshold) && now.toLocalTime().isBefore(threshold)
+                    && shift.getShiftStartTime().toLocalDate().isBefore(now.toLocalDate());
+
+            if (pastThreshold || openPastMidnight) {
+                log.info("Auto-closing shift {} (opened at {}) past hour {}",
+                        shift.getId(), shift.getShiftStartTime(), closeHour);
+                try {
+                    CashDrawers drawer = drawerRepository.findByStaffShiftsId(shift.getId())
+                            .stream().filter(d -> "OPEN".equals(d.getStatus()))
+                            .findFirst().orElse(null);
+                    if (drawer != null) {
+                        BigDecimal cashSales = paymentRepository.sumCompletedCashForShift(shift.getId());
+                        BigDecimal expectedCash = drawer.getOpeningBalance()
+                                .add(cashSales)
+                                .add(cashTransactionsRepository.sumNetCashForDrawer(drawer.getId()));
+                        drawer.setExpectedClosingBalance(expectedCash);
+                        // Do NOT set actualClosingBalance — manager must count physical cash
+                        // Do NOT set variance — cannot be calculated without actual count
+                        drawer.setClosingTime(LocalTime.now());
+                        drawer.setStatus("PENDING_RECONCILIATION");
+                        drawerRepository.save(drawer);
+                    }
+                    shift.setStatus(StaffShifts.Status.CLOSED);
+                    shift.setShiftEndTime(now);
+                    appendRemarks(shift, "Auto-closed at " + now
+                            + " (scheduled, requires manager reconciliation)");
+                    shiftRepository.save(shift);
+                    notifyBranch(shift.getBranch().getId(),
+                            Notification.Type.SHIFT_REMINDER,
+                            "Shift auto-closed",
+                            "Shift opened by " + shift.getUser().getFirstName()
+                                    + " " + shift.getUser().getLastName()
+                                    + " was auto-closed at " + shift.getBranch().getBranchName()
+                                    + " past the configured hour (" + closeHour + ":00).");
+                } catch (Exception e) {
+                    log.error("Failed to auto-close shift {}: {}", shift.getId(), e.getMessage());
+                }
+            }
+        }
+    }
+
     private StaffShifts getScopedShift(UUID id) {
         StaffShifts shift = getBranchShift(id);
         if (!shift.getUser().getId().equals(current.userId())) {
@@ -264,6 +406,22 @@ public class StaffShiftsService {
         String clean = trimToNull(remarks);
         if (clean == null) return;
         shift.setRemarks(shift.getRemarks() == null ? clean : shift.getRemarks() + "; " + clean);
+    }
+
+    private void notifyBranch(UUID branchId, Notification.Type type,
+                              String title, String message) {
+        try {
+            notificationRepository.save(Notification.builder()
+                    .title(title)
+                    .message(message)
+                    .type(type)
+                    .status(Notification.Status.UNREAD)
+                    .branchId(branchId)
+                    .referenceType("STAFF_SHIFT")
+                    .build());
+        } catch (Exception ignored) {
+            // A failed bell notification must never block shift operations.
+        }
     }
 
     private String trimToNull(String value) {

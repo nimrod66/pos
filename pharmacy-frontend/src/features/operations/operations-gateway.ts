@@ -1,5 +1,6 @@
 import { apiRequest } from "@/lib/api-client";
 import { DEMO_AUTH_ENABLED } from "@/lib/api-config";
+import { uuid } from "../../lib/uuid";
 
 type ApiPath = `/${string}`;
 
@@ -16,16 +17,29 @@ export interface Customer {
   phoneNumber: string | null;
   email: string | null;
   address: string | null;
+  kraPin: string | null;
   loyaltyPoints: number;
   notes: string | null;
+  balance?: number;
+  creditLimit?: number | null;
+  accountStatus?: string;
+  dateOfBirth?: string | null;
+  bloodType?: string | null;
+  allergies?: string | null;
+  medicalHistory?: string | null;
   createdAt: string;
   updatedAt: string;
 }
 
 export type CustomerInput = Pick<
   Customer,
-  "firstName" | "lastName" | "phoneNumber" | "email" | "address" | "notes"
->;
+  "firstName" | "lastName" | "phoneNumber" | "email" | "address" | "notes" | "kraPin"
+> & {
+  dateOfBirth?: string | null;
+  bloodType?: string | null;
+  allergies?: string | null;
+  medicalHistory?: string | null;
+};
 
 export interface PurchaseOrderItem {
   id: string;
@@ -111,6 +125,8 @@ export interface AuditLogEntry {
   tableName: string;
   recordId: string | null;
   action: string;
+  oldValue: string | null;
+  newValue: string | null;
   createdAt: string;
 }
 
@@ -118,6 +134,8 @@ export interface AuditLogFilters {
   tableName?: string;
   recordId?: string;
   userId?: string;
+  fromDate?: string;
+  toDate?: string;
 }
 
 interface OperationsGateway {
@@ -199,7 +217,9 @@ class LiveOperationsGateway implements OperationsGateway {
     if (filters.tableName) params.set("tableName", filters.tableName);
     if (filters.recordId) params.set("recordId", filters.recordId);
     if (filters.userId) params.set("userId", filters.userId);
-    const query = params.size ? `?${params.toString()}` : "";
+    if (filters.fromDate) params.set("fromDate", filters.fromDate);
+    if (filters.toDate) params.set("toDate", filters.toDate);
+    const query = params.toString() ? `?${params.toString()}` : "";
     return getAllPages<AuditLogEntry>(`/audit-logs${query}`);
   }
 
@@ -263,11 +283,13 @@ function previewSeed(): PreviewOperationsState {
         branchId: "preview-main",
         createdAt,
         id: "audit-preview-1",
+        oldValue: null,
         pharmacyId: "preview-pharmacy",
         recordId: null,
         tableName: "Authentication",
         userId: "owner-preview",
         userName: "Pharmacy Owner",
+        newValue: null,
       },
     ],
     customers: [
@@ -279,6 +301,7 @@ function previewSeed(): PreviewOperationsState {
         id: "customer-preview-1",
         lastName: "Wanjiku",
         loyaltyPoints: 40,
+        kraPin: null,
         notes: null,
         pharmacyId: "preview-pharmacy",
         phoneNumber: "0712345678",
@@ -315,12 +338,14 @@ function appendPreviewAudit(
     action,
     branchId: "preview-main",
     createdAt: new Date().toISOString(),
-    id: crypto.randomUUID(),
+    id: uuid(),
+    oldValue: null,
     pharmacyId: "preview-pharmacy",
     recordId,
     tableName,
     userId: "owner-preview",
     userName: "Pharmacy Owner",
+    newValue: null,
   });
 }
 
@@ -343,7 +368,7 @@ class PreviewOperationsGateway implements OperationsGateway {
     const customer: Customer = {
       ...input,
       createdAt: now,
-      id: crypto.randomUUID(),
+      id: uuid(),
       loyaltyPoints: 0,
       pharmacyId: "preview-pharmacy",
       updatedAt: now,
@@ -364,10 +389,10 @@ class PreviewOperationsGateway implements OperationsGateway {
       createdAt: now,
       deliveryDate: null,
       expectedDeliveryDate: input.expectedDeliveryDate,
-      id: crypto.randomUUID(),
+      id: uuid(),
       items: input.items.map((item) => ({
         ...item,
-        id: crypto.randomUUID(),
+        id: uuid(),
         medicineName: "Medicine",
         total:
           item.buyingPrice * item.quantity - item.discount + item.tax,
@@ -452,7 +477,7 @@ class PreviewOperationsGateway implements OperationsGateway {
       id: idempotencyKey,
       lines: input.lines.map((line) => ({
         ...line,
-        id: crypto.randomUUID(),
+        id: uuid(),
         medicineName: "Medicine",
       })),
       purchaseOrderId: input.purchaseOrdersId,

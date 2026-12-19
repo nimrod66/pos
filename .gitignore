@@ -45,3 +45,11 @@ __pycache__/
 *.py[cod]
 .venv*/
 /connectors/dist/
+
+# Database backups
+backups/
+
+# Local maven mirror workarounds + test output
+.mvn/maven.config
+.mvn/settings.xml
+scripts/last-run.txt

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createSeedWorkspace } from "@/features/workspace/data/seed-workspace";
 import {
@@ -8,9 +8,13 @@ import {
 
 describe("workspace transactions", () => {
   beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-07-15T09:00:00Z"));
     localStorage.clear();
     useWorkspaceStore.setState(createSeedWorkspace());
   });
+
+  afterEach(() => vi.useRealTimers());
 
   it("allocates stock from the earliest-expiring batch and updates the shift", () => {
     const before = useWorkspaceStore.getState();
@@ -159,9 +163,12 @@ describe("workspace transactions", () => {
       genericName: template.genericName,
       categoryId: template.categoryId,
       unitId: template.unitId,
+      buyingUnitId: null,
+      packSize: null,
       manufacturer: template.manufacturer,
       taxCategory: template.taxCategory,
       prescriptionRequired: template.prescriptionRequired,
+      controlledDrug: false,
       buyingPrice: template.buyingPrice,
       sellingPrice: template.sellingPrice,
       reorderLevel: template.reorderLevel,
@@ -195,9 +202,12 @@ describe("workspace transactions", () => {
       genericName: template.genericName,
       categoryId: template.categoryId,
       unitId: template.unitId,
+      buyingUnitId: null,
+      packSize: null,
       manufacturer: template.manufacturer,
       taxCategory: template.taxCategory,
       prescriptionRequired: template.prescriptionRequired,
+      controlledDrug: false,
       buyingPrice: template.buyingPrice,
       sellingPrice: template.sellingPrice,
       reorderLevel: template.reorderLevel,

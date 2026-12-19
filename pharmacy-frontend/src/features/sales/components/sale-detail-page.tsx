@@ -1,12 +1,19 @@
 "use client";
 
-import { ArrowLeft, CheckCircle2, Printer, RotateCcw } from "lucide-react";
+import {
+  ArrowLeft,
+  CheckCircle2,
+  Printer,
+  RotateCcw,
+  ShoppingCart,
+} from "lucide-react";
 import Link from "next/link";
 import { useParams, useSearchParams } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
 import {
   PrimaryButton,
+  PrimaryLink,
   SecondaryButton,
   SecondaryLink,
 } from "@/components/ui/buttons";
@@ -25,6 +32,7 @@ import type { PaymentMethod } from "@/features/workspace/types";
 import { cn } from "@/lib/cn";
 import { formatDateTime } from "@/lib/format";
 import { ApiClientError } from "@/lib/api-client";
+import { uuid } from "../../../lib/uuid";
 
 export function SaleDetailPage() {
   const params = useParams<{ id: string }>();
@@ -49,8 +57,9 @@ export function SaleDetailPage() {
   const [refundReference, setRefundReference] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  const [printedAt, setPrintedAt] = useState<string | null>(null);
   const [returnIdempotencyKey, setReturnIdempotencyKey] = useState(() =>
-    crypto.randomUUID(),
+    uuid(),
   );
   const selectedSaleItemId = returnableItems.some((item) => item.id === saleItemId)
     ? saleItemId
@@ -70,9 +79,17 @@ export function SaleDetailPage() {
       return;
     }
     autoPrintStarted.current = true;
-    const timer = window.setTimeout(() => window.print(), 350);
+    const timer = window.setTimeout(() => {
+      window.print();
+      setPrintedAt(new Date().toISOString());
+    }, 350);
     return () => window.clearTimeout(timer);
   }, [sale, searchParams]);
+
+  function printReceipt() {
+    window.print();
+    setPrintedAt(new Date().toISOString());
+  }
 
   if (!sale && (loadStatus === "idle" || loadStatus === "loading")) {
     return (
@@ -119,7 +136,7 @@ export function SaleDetailPage() {
         saleId: params.id,
         saleItemId: selectedSaleItemId,
       });
-      setReturnIdempotencyKey(crypto.randomUUID());
+      setReturnIdempotencyKey(uuid());
       setSuccess(
         `${quantity} item${quantity === 1 ? "" : "s"} returned. Refund due: ${formatKes(
           multiplyMoney(selectedItem?.unitPrice ?? "0.00", quantity),
@@ -130,7 +147,7 @@ export function SaleDetailPage() {
       setRefundReference("");
     } catch (caught) {
       if (!(caught instanceof ApiClientError) || caught.status !== 0) {
-        setReturnIdempotencyKey(crypto.randomUUID());
+        setReturnIdempotencyKey(uuid());
       }
       setError(
         getWorkspaceErrorMessage(caught, "The return could not be recorded."),
@@ -138,20 +155,34 @@ export function SaleDetailPage() {
     }
   }
 
+  const isReprint = searchParams.get("completed") !== "1";
+  const itemsCount = sale.items.reduce((sum, item) => sum + item.quantity, 0);
+
   return (
     <div>
       <div className="print:hidden">
         <PageHeader
-          eyebrow="Sales receipt"
+          eyebrow={isReprint ? "Receipt copy" : "Sales receipt"}
           title={sale.receiptNumber}
           description={`Completed ${formatDateTime(sale.completedAt)} by ${sale.cashierName}.`}
           actions={
             <>
+              {canSell ? (
+                <PrimaryLink href="/pos">
+                  <ShoppingCart aria-hidden="true" size={17} />
+                  New sale
+                </PrimaryLink>
+              ) : null}
               {canPrintReceipt ? (
-                <SecondaryButton type="button" onClick={() => window.print()}>
+                <SecondaryButton type="button" onClick={printReceipt}>
                   <Printer aria-hidden="true" size={17} />
-                  Print
+                  {printedAt ? "Print again" : "Print receipt"}
                 </SecondaryButton>
+              ) : null}
+              {isReprint && canPrintReceipt ? (
+                <span className="self-center text-xs font-semibold text-[var(--warning)]">
+                  Copies are watermarked COPY
+                </span>
               ) : null}
               {returnableItems.length > 0 && canReturnSale ? (
                 <PrimaryButton
@@ -171,6 +202,17 @@ export function SaleDetailPage() {
             <span>
               <strong>Sale completed.</strong> Stock and shift totals have been
               updated.
+              {canPrintReceipt ? (
+                printedAt ? (
+                  <span className="block text-xs text-[var(--text-muted)]">
+                    Receipt printed at {formatDateTime(printedAt)}.
+                  </span>
+                ) : (
+                  <span className="block text-xs text-[var(--text-muted)]">
+                    Receipt not printed yet — use the print button above.
+                  </span>
+                )
+              ) : null}
             </span>
           </div>
         ) : null}
@@ -187,25 +229,47 @@ export function SaleDetailPage() {
       <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_360px] print:block">
         <section
           className={cn(
-            "receipt-print mx-auto w-full max-w-2xl rounded-md border border-[var(--border)] bg-white p-5 shadow-sm sm:p-8 print:rounded-none print:border-0 print:shadow-none",
+            "receipt-print relative mx-auto w-full max-w-2xl overflow-hidden rounded-md border border-[var(--border)] bg-white p-5 shadow-sm sm:p-8 print:rounded-none print:border-0 print:shadow-none",
             settings.receiptPaperWidth === "58MM"
               ? "receipt-print--58mm"
               : "receipt-print--80mm",
           )}
         >
-          <div className="text-center">
+          {isReprint ? (
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 flex select-none items-center justify-center text-[6rem] font-black uppercase tracking-widest text-[var(--border)]/60 -rotate-12"
+            >
+              Copy
+            </span>
+          ) : null}
+          <div className="relative text-center">
             <h2 className="text-lg font-bold">{settings.pharmacyName}</h2>
+            {settings.address ? (
+              <p className="text-sm">{settings.address}</p>
+            ) : null}
             <p className="mt-1 text-sm">{settings.branchName}</p>
+            {settings.kraPin ? (
+              <p className="text-xs">PIN: {settings.kraPin}</p>
+            ) : null}
             {settings.phone ? (
               <p className="text-xs text-[var(--text-muted)]">{settings.phone}</p>
             ) : null}
           </div>
+          {isReprint ? (
+            <div className="relative mt-3 border-y border-dashed border-[var(--warning)] py-1.5 text-center">
+              <p className="text-base font-black uppercase text-[var(--warning)]" style={{ fontSize: "1.5rem" }}>
+                Copy
+              </p>
+              <p className="text-xs font-bold uppercase">This is not an official receipt</p>
+            </div>
+          ) : null}
           {sale.status !== "COMPLETED" ? (
-            <p className="mt-3 border-y border-dashed border-[var(--danger)] py-1.5 text-center text-xs font-bold text-[var(--danger)]">
+            <p className="relative mt-3 border-y border-dashed border-[var(--danger)] py-1.5 text-center text-xs font-bold text-[var(--danger)]">
               {sale.status.replaceAll("_", " ")}
             </p>
           ) : null}
-          <div className="my-5 border-y border-dashed border-[var(--border-strong)] py-3 text-xs">
+          <div className="relative my-5 border-y border-dashed border-[var(--border-strong)] py-3 text-xs">
             <div className="flex justify-between gap-4">
               <span>Receipt</span>
               <strong>{sale.receiptNumber}</strong>
@@ -218,8 +282,14 @@ export function SaleDetailPage() {
               <span>Cashier</span>
               <span>{sale.cashierName}</span>
             </div>
+            {sale.customerKraPin ? (
+              <div className="mt-1 flex justify-between gap-4">
+                <span>Buyer PIN</span>
+                <span>{sale.customerKraPin}</span>
+              </div>
+            ) : null}
           </div>
-          <table className="w-full text-sm">
+          <table className="relative w-full text-sm">
             <thead className="border-b border-[var(--border)] text-left text-xs text-[var(--text-muted)]">
               <tr>
                 <th className="pb-2 font-semibold">Item</th>
@@ -252,7 +322,7 @@ export function SaleDetailPage() {
               ))}
             </tbody>
           </table>
-          <div className="ml-auto mt-5 max-w-xs space-y-2 text-sm">
+          <div className="relative ml-auto mt-5 max-w-xs space-y-2 text-sm">
             <div className="flex justify-between gap-6">
               <span className="text-[var(--text-muted)]">Subtotal</span>
               <span>{formatKes(sale.subtotal)}</span>
@@ -271,12 +341,16 @@ export function SaleDetailPage() {
               <span>Net total</span>
               <span>{formatKes(addMoney(sale.total, `-${sale.refundTotal}`))}</span>
             </div>
+            <div className="flex justify-between gap-6 text-xs text-[var(--text-muted)]">
+              <span>Items number</span>
+              <span>{itemsCount}</span>
+            </div>
           </div>
-          <div className="mt-6 border-y border-dashed border-[var(--border-strong)] py-3 text-sm">
+          <div className="relative mt-6 border-y border-dashed border-[var(--border-strong)] py-3 text-sm">
             {sale.payments.map((payment, index) => (
               <div className={index ? "mt-2" : ""} key={`${payment.method}-${index}`}>
                 <div className="flex justify-between gap-4">
-                  <span>{payment.method === "MPESA" ? "M-Pesa" : "Cash"}</span>
+                  <span>{payment.method === "MPESA" ? "M-Pesa" : payment.method === "CREDIT" ? "Credit" : "Cash"}</span>
                   <strong>{formatKes(payment.amount)}</strong>
                 </div>
                 {payment.reference ? (
@@ -287,8 +361,26 @@ export function SaleDetailPage() {
                 ) : null}
               </div>
             ))}
+            {sale.cashTendered != null && sale.changeDue != null ? (
+              <div className="mt-3 flex justify-between gap-4 text-xs text-[var(--text-muted)]">
+                <span>Cash tendered</span>
+                <span className="font-mono">{formatKes(sale.cashTendered)}</span>
+              </div>
+            ) : null}
+            {sale.cashTendered != null && sale.changeDue != null && Number(sale.changeDue) > 0 ? (
+              <div className="mt-1 flex justify-between gap-4 font-semibold">
+                <span>Change due</span>
+                <span>{formatKes(sale.changeDue)}</span>
+              </div>
+            ) : null}
+            {Number(sale.amountOwed ?? 0) > 0 && (
+              <div className="mt-1 flex justify-between gap-4 font-semibold">
+                <span>Amount owed</span>
+                <span>{formatKes(sale.amountOwed!)}</span>
+              </div>
+            )}
           </div>
-          <p className="mt-6 text-center text-xs text-[var(--text-muted)]">
+          <p className="relative mt-6 text-center text-xs text-[var(--text-muted)]">
             {settings.receiptFooter}
           </p>
         </section>

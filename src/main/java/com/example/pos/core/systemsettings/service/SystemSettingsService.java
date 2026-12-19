@@ -1,12 +1,14 @@
 package com.example.pos.core.systemsettings.service;
 
 import com.example.pos.common.exception.ConflictException;
+import com.example.pos.common.exception.ForbiddenException;
 import com.example.pos.common.exception.ResourceNotFoundException;
 import com.example.pos.core.branch.model.Branch;
 import com.example.pos.core.branch.repository.BranchRepository;
 import com.example.pos.core.pharmacy.model.Pharmacy;
 import com.example.pos.core.pharmacy.repository.PharmacyRepository;
 import com.example.pos.core.systemsettings.dto.SystemSettingsRequestDto;
+import com.example.pos.core.systemsettings.dto.SystemSettingsResponseDto;
 import com.example.pos.core.systemsettings.model.SystemSettings;
 import com.example.pos.core.systemsettings.repository.SystemSettingsRepository;
 import com.example.pos.security.auth.AuthenticatedUserContext;
@@ -102,8 +104,37 @@ public class SystemSettingsService {
         return setting != null ? setting.getSettingValue() : defaultValue;
     }
 
+    /**
+     * Resolves a setting for any branch of the given pharmacy without
+     * requiring the caller to be signed into that branch. Used by
+     * pharmacy-wide reporting, which reads per-branch reference values for
+     * branches other than the active session branch.
+     */
+    @Transactional(readOnly = true)
+    public String resolvePharmacySettingValue(String key, UUID branchId, UUID pharmacyId,
+                                              String defaultValue) {
+        if (branchId != null && branchRepository.findByIdAndPharmacyId(branchId, pharmacyId)
+                .isEmpty()) {
+            throw new ForbiddenException("That branch belongs to another pharmacy");
+        }
+        return settingsRepository.findSetting(key, branchId, pharmacyId)
+                .or(() -> settingsRepository.findSetting(key, null, pharmacyId))
+                .map(SystemSettings::getSettingValue)
+                .filter(value -> value != null && !value.isBlank())
+                .orElse(defaultValue);
+    }
+
     public SystemSettings updateSetting(UUID id, SystemSettingsRequestDto dto) {
         SystemSettings settings = getSettingById(id);
+
+        // Secret-classified values: the API never returns them, so a masked
+        // or blank submission means "keep what is stored".
+        if (SystemSettingsResponseDto.isSecretKey(dto.getSettingKey())
+                && (dto.getSettingValue() == null
+                    || dto.getSettingValue().isBlank()
+                    || dto.getSettingValue().equals(SystemSettingsResponseDto.MASK))) {
+            dto.setSettingValue(settings.getSettingValue());
+        }
 
         if (dto.getBranchId() != null) {
             if (settings.getBranch() == null || !settings.getBranch().getId().equals(dto.getBranchId())) {

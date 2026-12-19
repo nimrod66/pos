@@ -53,9 +53,19 @@ class ReportingServiceTest {
     @Mock
     private StockRepository stockRepository;
     @Mock
+    private com.example.pos.sale.saleitems.repository.SaleItemsRepository saleItemsRepository;
+    @Mock
     private MedicineRepository medicineRepository;
     @Mock
     private BranchRepository branchRepository;
+    @Mock
+    private com.example.pos.procurement.goodsreceived.repository.GRNLineRepository grnLineRepository;
+    @Mock
+    private com.example.pos.customer.repository.CustomerRepository customerRepository;
+    @Mock
+    private com.example.pos.prescriptions.prescriptions.repository.PrescriptionsRepository prescriptionsRepository;
+    @Mock
+    private com.example.pos.finance.expenses.repository.ExpensesRepository expensesRepository;
     @Mock
     private SystemSettingsService settingsService;
     @Mock
@@ -73,8 +83,13 @@ class ReportingServiceTest {
                 salesRepository,
                 returnsRepository,
                 stockRepository,
+                saleItemsRepository,
                 medicineRepository,
+                grnLineRepository,
                 branchRepository,
+                customerRepository,
+                prescriptionsRepository,
+                expensesRepository,
                 settingsService,
                 current,
                 clock);
@@ -190,7 +205,7 @@ class ReportingServiceTest {
                 .thenReturn(List.of(nearExpiryStock, expiredStock));
         when(medicineRepository.findAllByPharmacyId(PHARMACY_ID))
                 .thenReturn(List.of(medicine));
-        when(settingsService.resolveSettingValue(
+        when(settingsService.resolvePharmacySettingValue(
                 "inventory.expiry_alert_days", BRANCH_ID, PHARMACY_ID, "90"))
                 .thenReturn("30");
 

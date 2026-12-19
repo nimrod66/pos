@@ -6,7 +6,10 @@ import {
   type TenantRole,
 } from "@/features/auth/access-control";
 import { useAuthStore } from "@/features/auth/store/auth-store";
+import { belongsToCashier } from "@/features/pos/store/offline-sales";
 import { createEmptyWorkspace } from "@/features/workspace/data/seed-workspace";
+import { calculateCheckoutPayments, checkoutLineCents } from "@/features/workspace/lib/checkout-payments";
+import { moneyToCents } from "@/features/workspace/lib/money";
 import type { WorkspaceGateway } from "@/features/workspace/gateway/workspace-gateway";
 import type {
   BackendBatch,
@@ -45,11 +48,17 @@ import type {
   PaymentMethod,
   PaymentCapabilities,
   PharmacySettings,
+  PluRow,
   PosLookupItem,
+  ProfitReport,
   ReceiveStockInput,
+  ReorderSuggestionReport,
   ReturnInput,
   Sale,
   SalesReport,
+  SlowStockReport,
+  FinancialSummary,
+  SupplierPriceComparison,
   Shift,
   StaffInput,
   StaffRole,
@@ -58,7 +67,7 @@ import type {
   SupplierInput,
   TaxCategory,
 } from "@/features/workspace/types";
-import { apiRequest } from "@/lib/api-client";
+import { ApiClientError, apiRequest } from "@/lib/api-client";
 
 type ApiPath = `/${string}`;
 
@@ -121,6 +130,7 @@ function saleStatus(status: string): Sale["status"] {
 }
 
 function paymentMethod(method: string): PaymentMethod {
+  if (method.toUpperCase() === "CREDIT") return "CREDIT";
   return method.toUpperCase().includes("MPESA") || method.toUpperCase().includes("M_PESA")
     ? "MPESA"
     : "CASH";
@@ -190,7 +200,7 @@ export class LiveWorkspaceGateway implements WorkspaceGateway {
     const lastName = names.join(" ") || "User";
     const response = await apiRequest<BackendUser>("/users", {
       body: {
-        branchId: session.user.activeBranch.id,
+        branchId: input.branchId || session.user.activeBranch.id,
         email: input.username.trim(),
         firstName,
         lastName,
@@ -228,58 +238,74 @@ export class LiveWorkspaceGateway implements WorkspaceGateway {
 
   async completeSale(input: CheckoutInput) {
     const state = useWorkspaceStore.getState();
-    if (!state.currentShiftId) {
+    if (input.origin) {
+      const { user } = this.requireSession();
+      if (!belongsToCashier(input.origin, {
+        cashierId: user.id,
+        branchId: user.activeBranch.id,
+      })) {
+        throw new WorkspaceError("CHECKOUT_ORIGIN_MISMATCH", "This sale belongs to another cashier or branch.");
+      }
+    }
+    const shiftId = input.origin?.shiftId ?? state.currentShiftId;
+    if (!shiftId) {
       throw new WorkspaceError("SHIFT_NOT_OPEN", "Open a shift before checkout.");
     }
     const lines = input.items.map((line) => {
       const medicine = state.medicines.find((candidate) => candidate.id === line.medicineId);
-      if (!medicine) {
+      if (!medicine && line.expectedUnitPrice === undefined) {
         throw new WorkspaceError("RESOURCE_NOT_FOUND", "A cart medicine is no longer available.");
       }
       if (!line.lineId) {
         throw new WorkspaceError("INVALID_CART", "Remove and add the cart item again before checkout.");
       }
+      const discountPercent = line.discountPercent ?? 0;
+      const conversion = line.unitConversion ?? 1;
+      const unitPriceCents = line.expectedUnitPrice === undefined
+        ? Math.round(moneyToCents(medicine!.sellingPrice) * conversion)
+        : moneyToCents(line.expectedUnitPrice);
       return {
-        expectedUnitPrice: Number(medicine.sellingPrice),
+        expectedUnitPrice: unitPriceCents / 100,
         lineId: line.lineId,
         medicineId: line.medicineId,
         quantity: line.quantity,
         requestedBatchId: null,
-        sellingUnitId: medicine.unitId || null,
+        sellingUnitId: line.sellingUnitId || medicine?.unitId || null,
+        discountPercent,
       };
     });
-    const total = lines.reduce(
-      (sum, line) => sum + line.expectedUnitPrice * line.quantity,
-      0,
-    );
-    const method = input.paymentMethod === "MPESA"
-      ? input.mpesaMode === "STK" ? "M_PESA" : "MPESA_MANUAL"
-      : "CASH";
+    const totalCents = lines.reduce((sum, line) => sum + checkoutLineCents(
+      moneyToCents(line.expectedUnitPrice), line.quantity, line.discountPercent,
+    ), 0);
+    const tender = calculateCheckoutPayments(totalCents, input);
+    if (tender.error !== null) {
+      throw new WorkspaceError("INVALID_PAYMENT", tender.error);
+    }
+
     const response = await apiRequest<BackendSale>("/sales", {
       body: {
-        cashTendered:
-          input.paymentMethod === "CASH"
-            ? Number(input.cashTendered ?? total.toFixed(2))
-            : null,
+        cashTendered: tender.cashTendered === null ? null : Number(tender.cashTendered),
         clientSaleId: input.idempotencyKey,
         customerId: input.customerId || null,
         items: lines,
         note: null,
-        payments: [
-          {
-            amount: total,
-            method,
-            reference:
-              input.paymentMethod === "MPESA" && input.mpesaMode === "MANUAL"
-                ? input.mpesaReference.trim()
-                : null,
-          },
-        ],
+        payments: tender.payments.map((payment) => ({
+          ...payment,
+          amount: Number(payment.amount),
+          method: payment.method === "MPESA"
+            ? input.mpesaMode === "STK" && input.paymentMethod === "MPESA" ? "M_PESA" : "MPESA_MANUAL"
+            : payment.method,
+        })),
         prescriptionReferenceId: input.prescriptionReferenceId || null,
-        shiftId: state.currentShiftId,
+        shiftId,
       },
       idempotencyKey: input.idempotencyKey,
       method: "POST",
+    }).catch((error: unknown) => {
+      if (input.origin && error instanceof ApiClientError && error.code === "SHIFT_NOT_ACTIVE") {
+        throw new WorkspaceError("SHIFT_NOT_ACTIVE", "The original shift is closed. Reconcile the queued sale with your manager.");
+      }
+      throw error;
     });
     const saleId = response.data.id ?? response.data.saleId;
     if (input.paymentMethod === "MPESA" && input.mpesaMode === "STK") {
@@ -376,9 +402,14 @@ export class LiveWorkspaceGateway implements WorkspaceGateway {
     );
     return {
       ...response.data,
-      grossSales: amount(response.data.grossSales),
-      netSales: amount(response.data.netSales),
-      refunds: amount(response.data.refunds),
+      grossSales:
+        response.data.grossSales == null
+          ? null
+          : amount(response.data.grossSales),
+      netSales:
+        response.data.netSales == null ? null : amount(response.data.netSales),
+      refunds:
+        response.data.refunds == null ? null : amount(response.data.refunds),
     };
   }
 
@@ -402,6 +433,21 @@ export class LiveWorkspaceGateway implements WorkspaceGateway {
     return (await apiRequest<PaymentCapabilities>("/payments/capabilities", {
       cache: "no-store",
     })).data;
+  }
+
+  async getPluReport(from?: string, to?: string): Promise<PluRow[]> {
+    const session = this.requireSession();
+    const params = new URLSearchParams({ branchId: session.user.activeBranch.id });
+    if (from) params.set("from", from);
+    if (to) params.set("to", to);
+    const response = await apiRequest<PluRow[]>(path(`/reports/plu?${params.toString()}`), {
+      cache: "no-store",
+    });
+    return response.data.map((row) => ({
+      ...row,
+      unitPrice: amount(row.unitPrice),
+      revenue: amount(row.revenue),
+    }));
   }
 
   async getSalesReport(from: string, to: string): Promise<SalesReport> {
@@ -432,6 +478,58 @@ export class LiveWorkspaceGateway implements WorkspaceGateway {
         netRevenue: amount(product.netRevenue),
       })),
     };
+  }
+
+  async getFinancialSummary(from: string, to: string): Promise<FinancialSummary> {
+    const session = this.requireSession();
+    const scope = session.user.roles.includes("OWNER")
+      ? "&pharmacyWide=true"
+      : "";
+    const response = await apiRequest<FinancialSummary>(
+      path(
+        `/reports/financial-summary?branchId=${session.user.activeBranch.id}` +
+          `&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}${scope}`,
+      ),
+      { cache: "no-store" },
+    );
+    return response.data;
+  }
+
+  async getProfitReport(from: string, to: string): Promise<ProfitReport> {
+    const session = this.requireSession();
+    const scope = session.user.roles.includes("OWNER") ? "&pharmacyWide=true" : "";
+    const response = await apiRequest<ProfitReport>(
+      path(`/reports/profit?branchId=${session.user.activeBranch.id}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}${scope}`),
+      { cache: "no-store" },
+    );
+    return response.data;
+  }
+
+  async getSlowStockReport(): Promise<SlowStockReport> {
+    const session = this.requireSession();
+    const response = await apiRequest<SlowStockReport>(
+      path(`/reports/slow-stock?branchId=${session.user.activeBranch.id}`),
+      { cache: "no-store" },
+    );
+    return response.data;
+  }
+
+  async getReorderSuggestionReport(): Promise<ReorderSuggestionReport> {
+    const session = this.requireSession();
+    const response = await apiRequest<ReorderSuggestionReport>(
+      path(`/reports/reorder-suggestions?branchId=${session.user.activeBranch.id}`),
+      { cache: "no-store" },
+    );
+    return response.data;
+  }
+
+  async getSupplierPriceComparison(): Promise<SupplierPriceComparison[]> {
+    const session = this.requireSession();
+    const response = await apiRequest<SupplierPriceComparison[]>(
+      path(`/reports/supplier-prices?branchId=${session.user.activeBranch.id}`),
+      { cache: "no-store" },
+    );
+    return response.data;
   }
 
   async hydrate() {
@@ -589,6 +687,11 @@ export class LiveWorkspaceGateway implements WorkspaceGateway {
         settings: {
           ...currentSettings,
           branchName: activeBranch?.branchName ?? session.user.activeBranch.name,
+          kraPin: activePharmacy?.kraPin ?? currentSettings.kraPin,
+          address:
+            activeBranch?.location ??
+            activePharmacy?.address ??
+            currentSettings.address,
           lowStockThresholdDays: settingNumber(
             settingValue("inventory.low_stock_threshold"),
             currentSettings.lowStockThresholdDays,
@@ -615,6 +718,9 @@ export class LiveWorkspaceGateway implements WorkspaceGateway {
           id: unit.id,
           name: unit.unitName,
           symbol: unit.unitAbbreviation,
+          parentUnitId: unit.parentUnitId ?? null,
+          parentUnitName: unit.parentUnitName ?? null,
+          conversionFactor: unit.conversionFactor ?? null,
         })),
       });
     } catch (error) {
@@ -638,9 +744,16 @@ export class LiveWorkspaceGateway implements WorkspaceGateway {
   }
 
   async receiveStock(input: ReceiveStockInput) {
-    const response = await apiRequest<BackendGoodsReceipt>("/goods-received", {
-      body: {
-        lines: [
+    const lines = input.lines?.length
+      ? input.lines.map((line) => ({
+          batchNumber: line.batchNumber.trim(),
+          expiryDate: line.expiryDate,
+          medicineId: line.medicineId,
+          purchaseOrderLineId: null,
+          quantity: line.quantity,
+          unitCost: Number(line.unitCost),
+        }))
+      : [
           {
             batchNumber: input.batchNumber.trim(),
             expiryDate: input.expiryDate,
@@ -649,7 +762,10 @@ export class LiveWorkspaceGateway implements WorkspaceGateway {
             quantity: input.quantity,
             unitCost: Number(input.unitCost),
           },
-        ],
+        ];
+    const response = await apiRequest<BackendGoodsReceipt>("/goods-received", {
+      body: {
+        lines,
         purchaseOrdersId: null,
         receivedAt: localDateTime(),
         remarks: input.remarks?.trim() || null,
@@ -722,8 +838,22 @@ export class LiveWorkspaceGateway implements WorkspaceGateway {
   async setMedicineStatus(id: string, status: MedicineInput["status"]) {
     const medicine = this.requireMedicine(id);
     await this.updateMedicine(id, {
-      ...medicine,
+      barcode: medicine.barcode,
+      brandName: medicine.brandName,
+      buyingPrice: medicine.buyingPrice,
+      buyingUnitId: medicine.buyingUnitId,
+      categoryId: medicine.categoryId,
+      controlledDrug: medicine.controlledDrug,
+      genericName: medicine.genericName,
+      manufacturer: medicine.manufacturer,
+      packSize: medicine.packSize,
+      prescriptionRequired: medicine.prescriptionRequired,
+      reorderLevel: medicine.reorderLevel,
+      sellingPrice: medicine.sellingPrice,
+      sku: medicine.sku,
       status,
+      taxCategory: medicine.taxCategory,
+      unitId: medicine.unitId,
     });
   }
 
@@ -763,7 +893,7 @@ export class LiveWorkspaceGateway implements WorkspaceGateway {
     const lastName = names.join(" ") || "User";
     await apiRequest<BackendUser>(path(`/users/${id}`), {
       body: {
-        branchId: session.user.activeBranch.id,
+        branchId: input.branchId || session.user.activeBranch.id,
         email: input.username.trim(),
         firstName,
         lastName,
@@ -967,6 +1097,7 @@ export class LiveWorkspaceGateway implements WorkspaceGateway {
       medicineId: batch.medicineId,
       quantity: stockByBatch.get(batch.id)?.quantityAvailable ?? 0,
       receivedAt: batch.createdAt,
+      shelfLocation: stockByBatch.get(batch.id)?.shelfLocation ?? null,
       supplierId: supplierByBatch.get(batch.id) ?? "",
       unitCost: amount(batch.buyingPrice),
     }));
@@ -1001,12 +1132,16 @@ export class LiveWorkspaceGateway implements WorkspaceGateway {
       id: medicine.id,
       manufacturer: medicine.manufacturerName ?? "Unknown manufacturer",
       prescriptionRequired: medicine.requiresPrescription,
+      controlledDrug: medicine.controlledDrug,
       reorderLevel: medicine.reorderLevel ?? 0,
       sellingPrice: amount(medicine.sellingPrice),
       sku: medicine.sku ?? "",
       status: medicine.status === "AVAILABLE" ? "ACTIVE" : "INACTIVE",
       taxCategory: tax?.code ?? "EXEMPT",
       unitId: medicine.unitId ?? "",
+      buyingUnitId: medicine.buyingUnitId ?? null,
+      buyingUnitName: medicine.buyingUnitName ?? null,
+      packSize: medicine.packSize ?? null,
     };
   }
 
@@ -1018,6 +1153,7 @@ export class LiveWorkspaceGateway implements WorkspaceGateway {
       medicineId: item.medicineId,
       quantity: item.available,
       receivedAt: new Date().toISOString(),
+      shelfLocation: null,
       supplierId: "",
       unitCost: "0.00",
     }));
@@ -1068,6 +1204,11 @@ export class LiveWorkspaceGateway implements WorkspaceGateway {
       receiptNumber:
         sale.receipt?.receiptNumber ?? sale.invoiceNumber ?? sale.saleNumber ?? id.slice(0, 8),
       refundTotal: amount(sale.refundTotal),
+      customerKraPin: sale.customerKraPin ?? null,
+      cashTendered:
+        sale.cashTendered == null ? null : amount(sale.cashTendered),
+      changeDue: sale.changeDue == null ? null : amount(sale.changeDue),
+      amountOwed: sale.amountOwed == null ? null : amount(sale.amountOwed),
       shiftId: sale.shiftId,
       status,
       subtotal: amount(sale.subtotal),
@@ -1105,6 +1246,8 @@ export class LiveWorkspaceGateway implements WorkspaceGateway {
       roles,
       status: user.status === "ACTIVE" ? "ACTIVE" : "DISABLED",
       username: user.email,
+      branchId: user.branchId ?? null,
+      branchName: user.branchName ?? null,
     };
   }
 
@@ -1135,10 +1278,12 @@ export class LiveWorkspaceGateway implements WorkspaceGateway {
       barcode: input.barcode.trim() || null,
       brandName: input.brandName.trim(),
       buyingPrice: Number(input.buyingPrice),
+      buyingUnitId: input.buyingUnitId || null,
       genericName: input.genericName.trim(),
-      isControlledDrug: false,
+      isControlledDrug: input.controlledDrug ?? false,
       manufacturerId: manufacturer.id,
       medicineCategoriesId: input.categoryId,
+      packSize: input.packSize || null,
       reorderLevel: input.reorderLevel,
       requiresPrescription: input.prescriptionRequired,
       requiresRefrigeration: false,

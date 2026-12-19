@@ -3,23 +3,25 @@ import type { ComponentProps, ReactNode } from "react";
 import { cn } from "@/lib/cn";
 
 export const controlClassName =
-  "min-h-10 w-full rounded-md border border-[var(--border-strong)] bg-white px-3 text-sm text-[var(--text)] outline-none transition focus:border-[var(--brand)] focus:ring-2 focus:ring-[var(--brand-ring)] disabled:cursor-not-allowed disabled:bg-[var(--surface-muted)] disabled:text-[var(--text-subtle)]";
+  "min-h-10 w-full rounded-md border border-[var(--border-strong)] bg-[var(--surface-raised)] px-3 text-sm text-[var(--text)] outline-none transition focus:border-[var(--brand)] focus:ring-2 focus:ring-[var(--brand-ring)] disabled:cursor-not-allowed disabled:bg-[var(--surface-muted)] disabled:text-[var(--text-subtle)]";
 
 export function Field({
   children,
+  className,
   error,
   hint,
   label,
   required,
 }: {
   children: ReactNode;
+  className?: string;
   error?: string;
   hint?: string;
   label: string;
   required?: boolean;
 }) {
   return (
-    <label className="block text-sm font-medium text-[var(--text)]">
+    <label className={cn("block text-sm font-medium text-[var(--text)]", className)}>
       <span className="mb-1.5 block">
         {label}
         {required ? <span className="text-[var(--danger)]"> *</span> : null}

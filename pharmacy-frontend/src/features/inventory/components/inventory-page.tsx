@@ -2,10 +2,13 @@
 
 import { AlertTriangle, Boxes, ClipboardList, Layers3, Plus } from "lucide-react";
 import { useMemo, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 
-import { PrimaryLink } from "@/components/ui/buttons";
+import { PrimaryButton, PrimaryLink, SecondaryButton } from "@/components/ui/buttons";
 import { EmptyState } from "@/components/ui/empty-state";
-import { Input } from "@/components/ui/form-controls";
+import { Field, FormError, Input, Select } from "@/components/ui/form-controls";
+import { Modal } from "@/components/ui/modal";
+import { PaginationControls, usePagination } from "@/components/ui/pagination";
 import { PageHeader } from "@/components/ui/page-header";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { PERMISSIONS } from "@/features/auth/access-control";
@@ -16,7 +19,11 @@ import {
   daysUntil,
   stockForMedicine,
 } from "@/features/workspace/lib/workspace-helpers";
-import { useWorkspaceQuery } from "@/features/workspace/gateway/workspace-gateway";
+import {
+  useWorkspaceQuery,
+  workspaceGateway,
+} from "@/features/workspace/gateway/workspace-gateway";
+import { apiRequest } from "@/lib/api-client";
 import { cn } from "@/lib/cn";
 
 type InventoryTab = "stock" | "batches" | "movements" | "alerts";
@@ -35,6 +42,8 @@ function expiryTone(days: number, nearExpiryDays: number) {
 }
 
 export function InventoryPage() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
   const medicines = useWorkspaceQuery((state) => state.medicines);
   const batches = useWorkspaceQuery((state) => state.batches);
   const suppliers = useWorkspaceQuery((state) => state.suppliers);
@@ -42,8 +51,48 @@ export function InventoryPage() {
   const units = useWorkspaceQuery((state) => state.units);
   const settings = useWorkspaceQuery((state) => state.settings);
   const canReceiveStock = usePermission(PERMISSIONS.INVENTORY_RECEIVE);
-  const [tab, setTab] = useState<InventoryTab>("stock");
+  const canWriteOff = usePermission(PERMISSIONS.INVENTORY_ADJUST_APPROVE);
+  const requestedTab = searchParams.get("tab");
+  const [tab, setTab] = useState<InventoryTab>(
+    tabs.some((item) => item.id === requestedTab)
+      ? (requestedTab as InventoryTab)
+      : "stock",
+  );
   const [query, setQuery] = useState("");
+  const [writeOffTarget, setWriteOffTarget] = useState<{
+    batch: { id: string; batchNumber: string; quantity: number };
+    medicineName: string;
+    remaining: number;
+  } | null>(null);
+  const [writeOffQty, setWriteOffQty] = useState("1");
+  const [writeOffMethod, setWriteOffMethod] = useState("DISPOSAL");
+  const [writeOffBusy, setWriteOffBusy] = useState(false);
+  const [writeOffError, setWriteOffError] = useState<string | null>(null);
+
+  async function submitWriteOff(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!writeOffTarget || writeOffBusy) return;
+    setWriteOffBusy(true);
+    setWriteOffError(null);
+    try {
+      await apiRequest("/expiry-logs", {
+        method: "POST",
+        body: {
+          medicineBatchesId: writeOffTarget.batch.id,
+          disposalMethod: writeOffMethod,
+          quantityDisposed: Math.max(1, Math.floor(Number(writeOffQty) || 1)),
+        },
+      });
+      setWriteOffTarget(null);
+      await workspaceGateway.hydrate();
+    } catch (caught) {
+      setWriteOffError(
+        caught instanceof Error ? caught.message : "The write-off could not be recorded.",
+      );
+    } finally {
+      setWriteOffBusy(false);
+    }
+  }
 
   const normalizedQuery = query.trim().toLowerCase();
   const stockRows = useMemo(
@@ -90,6 +139,9 @@ export function InventoryPage() {
   const lowStock = stockRows.filter(
     ({ medicine, stock }) => medicine.status === "ACTIVE" && stock <= medicine.reorderLevel,
   );
+  const overviewPage = usePagination(stockRows, 25);
+  const batchesPage = usePagination(visibleBatches, 25);
+  const movementsPage = usePagination(visibleMovements, 25);
   const expiryAlerts = visibleBatches.filter(
     (batch) => daysUntil(batch.expiryDate) <= settings.nearExpiryDays,
   );
@@ -144,7 +196,8 @@ export function InventoryPage() {
         </div>
 
         {tab === "stock" ? (
-          stockRows.length ? (
+          <>
+          {stockRows.length ? (
             <div className="overflow-x-auto">
               <table className="w-full min-w-[760px] text-left text-sm">
                 <thead className="bg-[var(--surface-muted)] text-xs uppercase text-[var(--text-muted)]">
@@ -157,7 +210,7 @@ export function InventoryPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border)]">
-                  {stockRows.map(({ batches: batchCount, medicine, stock }) => {
+                  {overviewPage.pageRows.map(({ batches: batchCount, medicine, stock }) => {
                     const unit = units.find((item) => item.id === medicine.unitId);
                     const isLow = stock <= medicine.reorderLevel;
                     return (
@@ -188,11 +241,17 @@ export function InventoryPage() {
             </div>
           ) : (
             <EmptyState icon={Boxes} title="No stock records found" description="Try a different search." />
-          )
-        ) : null}
-
-        {tab === "batches" ? (
-          visibleBatches.length ? (
+          )}
+          <PaginationControls
+            page={overviewPage.page}
+            pageCount={overviewPage.pageCount}
+            total={overviewPage.total}
+            pageSize={overviewPage.pageSize}
+            onPage={overviewPage.setPage}
+          />
+        </>) : null}
+        {tab === "batches" ? (<>
+          {visibleBatches.length ? (
             <div className="overflow-x-auto">
               <table className="w-full min-w-[980px] text-left text-sm">
                 <thead className="bg-[var(--surface-muted)] text-xs uppercase text-[var(--text-muted)]">
@@ -203,10 +262,11 @@ export function InventoryPage() {
                     <th className="px-4 py-3 font-semibold">Expiry</th>
                     <th className="px-4 py-3 text-right font-semibold">Quantity</th>
                     <th className="px-4 py-3 text-right font-semibold">Unit cost</th>
+                    <th className="px-4 py-3 font-semibold">Shelf</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border)]">
-                  {visibleBatches.map((batch) => {
+                  {batchesPage.pageRows.map((batch) => {
                     const medicine = medicines.find((item) => item.id === batch.medicineId);
                     const supplier = suppliers.find((item) => item.id === batch.supplierId);
                     const expiryDays = daysUntil(batch.expiryDate);
@@ -223,6 +283,7 @@ export function InventoryPage() {
                         </td>
                         <td className="px-4 py-3.5 text-right font-semibold">{batch.quantity}</td>
                         <td className="px-4 py-3.5 text-right">{formatKes(batch.unitCost)}</td>
+                        <td className="px-4 py-3.5 text-xs text-[var(--text-muted)]">{batch.shelfLocation || "—"}</td>
                       </tr>
                     );
                   })}
@@ -231,11 +292,18 @@ export function InventoryPage() {
             </div>
           ) : (
             <EmptyState icon={Layers3} title="No batches found" description="Try a different search or receive new stock." />
-          )
-        ) : null}
+          )}
+          <PaginationControls
+            page={batchesPage.page}
+            pageCount={batchesPage.pageCount}
+            total={batchesPage.total}
+            pageSize={batchesPage.pageSize}
+            onPage={batchesPage.setPage}
+          />
+        </>) : null}
 
-        {tab === "movements" ? (
-          visibleMovements.length ? (
+        {tab === "movements" ? (<>
+          {visibleMovements.length ? (
             <div className="overflow-x-auto">
               <table className="w-full min-w-[900px] text-left text-sm">
                 <thead className="bg-[var(--surface-muted)] text-xs uppercase text-[var(--text-muted)]">
@@ -249,7 +317,7 @@ export function InventoryPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border)]">
-                  {visibleMovements.map((movement) => {
+                  {movementsPage.pageRows.map((movement) => {
                     const medicine = medicines.find((item) => item.id === movement.medicineId);
                     return (
                       <tr key={movement.id}>
@@ -269,16 +337,45 @@ export function InventoryPage() {
             </div>
           ) : (
             <EmptyState icon={ClipboardList} title="No movements found" description="Try a different search." />
-          )
-        ) : null}
+          )}
+          <PaginationControls
+            page={movementsPage.page}
+            pageCount={movementsPage.pageCount}
+            total={movementsPage.total}
+            pageSize={movementsPage.pageSize}
+            onPage={movementsPage.setPage}
+          />
+        </>) : null}
 
         {tab === "alerts" ? (
           <div className="grid gap-6 p-4 lg:grid-cols-2 lg:p-6">
             <section>
-              <h2 className="flex items-center gap-2 text-sm font-semibold">
-                <AlertTriangle aria-hidden="true" className="text-[var(--danger)]" size={17} />
-                Low stock ({lowStock.length})
-              </h2>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="flex items-center gap-2 text-sm font-semibold">
+                  <AlertTriangle aria-hidden="true" className="text-[var(--danger)]" size={17} />
+                  Low stock ({lowStock.length})
+                </h2>
+                {lowStock.length && canWriteOff ? (
+                  <SecondaryButton
+                    type="button"
+                    onClick={() => {
+                      const draft = lowStock.map(({ medicine, stock }) => ({
+                        medicineId: medicine.id,
+                        brandName: medicine.brandName,
+                        suggestedQty: Math.max(1, (medicine.reorderLevel ?? 0) - stock),
+                        unitCost: medicine.buyingPrice,
+                      }));
+                      window.localStorage.setItem(
+                        "pharmacy-pos:reorder-draft",
+                        JSON.stringify(draft),
+                      );
+                      router.push("/procurement/purchase-orders?draft=1");
+                    }}
+                  >
+                    Draft purchase order
+                  </SecondaryButton>
+                ) : null}
+              </div>
               <div className="mt-3 divide-y divide-[var(--border)] border-y border-[var(--border)]">
                 {lowStock.length ? lowStock.map(({ medicine, stock }) => (
                   <div className="flex items-center justify-between gap-4 py-3" key={medicine.id}>
@@ -306,7 +403,20 @@ export function InventoryPage() {
                         <p className="truncate text-sm font-semibold">{medicine?.brandName}</p>
                         <p className="text-xs text-[var(--text-muted)]">{batch.batchNumber} · {batch.quantity} units</p>
                       </div>
-                      <StatusBadge tone={expiryTone(remaining, settings.nearExpiryDays)}>{remaining < 0 ? "Expired" : `${remaining} days`}</StatusBadge>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <StatusBadge tone={expiryTone(remaining, settings.nearExpiryDays)}>{remaining < 0 ? "Expired" : `${remaining} days`}</StatusBadge>
+                        {canWriteOff ? (
+                          <SecondaryButton
+                            type="button"
+                            title="Write off this batch as expired stock"
+                            onClick={() =>
+                              setWriteOffTarget({ batch, medicineName: medicine?.brandName ?? "Batch", remaining })
+                            }
+                          >
+                            Write off
+                          </SecondaryButton>
+                        ) : null}
+                      </div>
                     </div>
                   );
                 }) : <p className="py-5 text-sm text-[var(--text-muted)]">No batches are near expiry.</p>}
@@ -315,6 +425,65 @@ export function InventoryPage() {
           </div>
         ) : null}
       </section>
+
+      {writeOffTarget ? (
+        <Modal
+          open
+          onClose={() => setWriteOffTarget(null)}
+          title="Write off expired stock"
+        >
+          <form onSubmit={submitWriteOff}>
+            <p className="text-sm text-[var(--text-muted)]">
+              {writeOffTarget.medicineName} · batch {writeOffTarget.batch.batchNumber} ·{" "}
+              {writeOffTarget.batch.quantity} units on hand. This removes units from
+              sellable stock permanently and records a regulatory disposal log.
+            </p>
+            <div className="mt-4 grid gap-4 sm:grid-cols-2">
+              <Field label="Units to dispose" required>
+                <Input
+                  autoFocus
+                  inputMode="numeric"
+                  min={1}
+                  max={writeOffTarget.batch.quantity}
+                  type="number"
+                  value={writeOffQty}
+                  onChange={(event) => setWriteOffQty(event.target.value)}
+                />
+              </Field>
+              <Field label="Disposal method" required>
+                <Select
+                  value={writeOffMethod}
+                  onChange={(event) => setWriteOffMethod(event.target.value)}
+                >
+                  <option value="DISPOSAL">Disposal</option>
+                  <option value="RETURN_TO_SUPPLIER">Return to supplier</option>
+                  <option value="DESTRUCTION">Destruction</option>
+                  <option value="DONATION">Donation (pre-expiry)</option>
+                </Select>
+              </Field>
+            </div>
+            <div className="mt-4">
+              <FormError message={writeOffError} />
+            </div>
+            <div className="mt-4 flex justify-end gap-2">
+              <SecondaryButton type="button" onClick={() => setWriteOffTarget(null)}>
+                Cancel
+              </SecondaryButton>
+              <PrimaryButton
+                type="submit"
+                disabled={
+                  writeOffBusy ||
+                  !writeOffQty ||
+                  Number(writeOffQty) < 1 ||
+                  Number(writeOffQty) > writeOffTarget.batch.quantity
+                }
+              >
+                {writeOffBusy ? "Saving..." : "Record write-off"}
+              </PrimaryButton>
+            </div>
+          </form>
+        </Modal>
+      ) : null}
     </div>
   );
 }

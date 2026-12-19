@@ -6,6 +6,9 @@ import com.example.pos.common.exception.ConflictException;
 import com.example.pos.common.exception.ForbiddenException;
 import com.example.pos.common.exception.ResourceNotFoundException;
 import com.example.pos.core.branch.model.Branch;
+import com.example.pos.operations.model.OperationalMetricEvent;
+import com.example.pos.operations.service.OperationalMetricsService;
+import com.example.pos.sale.payment.service.MpesaSettings;
 import com.example.pos.core.branch.repository.BranchRepository;
 import com.example.pos.user.staffshifts.model.StaffShifts;
 import com.example.pos.user.staffshifts.repository.StaffShiftsRepository;
@@ -32,6 +35,7 @@ import org.springframework.session.FindByIndexNameSessionRepository;
 import org.springframework.session.Session;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Duration;
@@ -55,18 +59,10 @@ public class AuthService {
     private final FindByIndexNameSessionRepository<? extends Session> sessionRepository;
     private final Duration inactivityTimeout;
     private final Duration absoluteSessionTimeout;
-
-    @Value("${mpesa.consumer-key:}")
-    private String mpesaConsumerKey;
-
-    @Value("${mpesa.consumer-secret:}")
-    private String mpesaConsumerSecret;
-
-    @Value("${mpesa.passkey:}")
-    private String mpesaPasskey;
-
-    @Value("${mpesa.callback-url:}")
-    private String mpesaCallbackUrl;
+    private final MpesaSettings mpesaSettings;
+    private final LoginLockoutService lockoutService;
+    private final AuthFailedLoginRepository failedLoginRepository;
+    private final OperationalMetricsService metricsService;
 
     public AuthService(AuthenticationManager authenticationManager,
                        UserRepository userRepository,
@@ -78,7 +74,11 @@ public class AuthService {
                        CsrfTokenRepository csrfTokenRepository,
                        FindByIndexNameSessionRepository<? extends Session> sessionRepository,
                        @Value("${spring.session.timeout:30m}") Duration inactivityTimeout,
-                       @Value("${pos.security.absolute-session-timeout:12h}") Duration absoluteSessionTimeout) {
+                       @Value("${pos.security.absolute-session-timeout:12h}") Duration absoluteSessionTimeout,
+                       MpesaSettings mpesaSettings,
+                       LoginLockoutService lockoutService,
+                       AuthFailedLoginRepository failedLoginRepository,
+                       OperationalMetricsService metricsService) {
         this.authenticationManager = authenticationManager;
         this.userRepository = userRepository;
         this.loginHistoryRepository = loginHistoryRepository;
@@ -90,15 +90,40 @@ public class AuthService {
         this.sessionRepository = sessionRepository;
         this.inactivityTimeout = inactivityTimeout;
         this.absoluteSessionTimeout = absoluteSessionTimeout;
+        this.mpesaSettings = mpesaSettings;
+        this.lockoutService = lockoutService;
+        this.failedLoginRepository = failedLoginRepository;
+        this.metricsService = metricsService;
     }
+
+    private static final int MAX_FAILED_LOGINS = 5;
+    private static final int LOCKOUT_MINUTES = 15;
 
     public MeResponse login(String email, String password, HttpServletRequest request,
                             HttpServletResponse response) {
         String normalizedEmail = email.trim().toLowerCase(Locale.ROOT);
-        Authentication auth = authenticationManager.authenticate(
-                new UsernamePasswordAuthenticationToken(normalizedEmail, password));
+        enforceLockout(normalizedEmail);
+        Authentication auth;
+        try {
+            auth = authenticationManager.authenticate(
+                    new UsernamePasswordAuthenticationToken(normalizedEmail, password));
+            lockoutService.clearFailures(normalizedEmail);
+            metricsService.record(OperationalMetricEvent.EventType.LOGIN,
+                    OperationalMetricEvent.EventStatus.SUCCESS, "LOGIN_SUCCESS", "auth-service",
+                    null, null, null, null, normalizedEmail);
+        } catch (BadCredentialsException ex) {
+            recordFailedLogin(normalizedEmail);
+            metricsService.record(OperationalMetricEvent.EventType.LOGIN,
+                    OperationalMetricEvent.EventStatus.FAILED, "BAD_CREDENTIALS", "auth-service",
+                    null, null, null, null, normalizedEmail);
+            throw ex;
+        }
 
-        revokePrincipalSessions(normalizedEmail);
+        try {
+            revokePrincipalSessionsInNewTransaction(normalizedEmail);
+        } catch (Exception ex) {
+            log.warn("Failed to revoke old sessions for {}: {}", normalizedEmail, ex.getMessage());
+        }
 
         HttpSession session = request.getSession(true);
         request.changeSessionId();
@@ -113,14 +138,18 @@ public class AuthService {
         User user = userRepository.findByEmail(normalizedEmail)
                 .orElseThrow(() -> new BadCredentialsException("Invalid email or password"));
 
-        LoginHistory history = LoginHistory.builder()
-                .user(user)
-                .loginTime(LocalDateTime.now())
-                .ipAddress(getClientIp(request))
-                .browser(getHeader(request, "User-Agent"))
-                .device(getHeader(request, "User-Agent"))
-                .build();
-        loginHistoryRepository.save(history);
+        try {
+            LoginHistory history = LoginHistory.builder()
+                    .user(user)
+                    .loginTime(LocalDateTime.now())
+                    .ipAddress(getClientIp(request))
+                    .browser(getHeader(request, "User-Agent"))
+                    .device(getHeader(request, "User-Agent"))
+                    .build();
+            loginHistoryRepository.save(history);
+        } catch (Exception ex) {
+            log.warn("Failed to record login history for {}: {}", normalizedEmail, ex.getMessage());
+        }
 
         user.setLastLogin(LocalDateTime.now());
         userRepository.save(user);
@@ -149,6 +178,14 @@ public class AuthService {
 
     public CsrfToken getCsrfToken(HttpServletRequest request) {
         return (CsrfToken) request.getAttribute(CsrfToken.class.getName());
+    }
+
+    private void enforceLockout(String normalizedEmail) {
+        lockoutService.enforceLockout(normalizedEmail);
+    }
+
+    private void recordFailedLogin(String normalizedEmail) {
+        lockoutService.recordFailure(normalizedEmail);
     }
 
     public MeResponse switchBranch(UUID userId, UUID branchId,
@@ -249,9 +286,7 @@ public class AuthService {
 
         Map<String, Boolean> featureFlags = new LinkedHashMap<>();
         featureFlags.put("hybridSync", false);
-        featureFlags.put("mpesaStk", notBlank(mpesaConsumerKey)
-                && notBlank(mpesaConsumerSecret) && notBlank(mpesaPasskey)
-                && notBlank(mpesaCallbackUrl));
+        featureFlags.put("mpesaStk", mpesaSettings.resolve().stkReady());
         featureFlags.put("etimsDirect", false);
 
         String expiresAt = null;
@@ -312,13 +347,20 @@ public class AuthService {
         return value != null && value.length() > 200 ? value.substring(0, 200) : value;
     }
 
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void revokePrincipalSessionsInNewTransaction(String principalName) {
+        try {
+            sessionRepository.findByPrincipalName(principalName)
+                    .keySet()
+                    .forEach(sessionRepository::deleteById);
+        } catch (Exception ex) {
+            log.warn("Failed to revoke sessions for {}: {}", principalName, ex.getMessage());
+        }
+    }
+
     private void revokePrincipalSessions(String principalName) {
         sessionRepository.findByPrincipalName(principalName)
                 .keySet()
                 .forEach(sessionRepository::deleteById);
-    }
-
-    private boolean notBlank(String value) {
-        return value != null && !value.isBlank();
     }
 }

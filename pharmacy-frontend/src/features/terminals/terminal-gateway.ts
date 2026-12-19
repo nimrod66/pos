@@ -1,6 +1,7 @@
 import type { SystemStatus } from "@/types/api";
 import { apiRequest } from "@/lib/api-client";
 import { DEMO_AUTH_ENABLED } from "@/lib/api-config";
+import { uuid } from "../../lib/uuid";
 
 type ApiPath = `/${string}`;
 
@@ -71,6 +72,8 @@ export interface Terminal {
   supportedApiVersion: string | null;
   lastUpdate: string | null;
   minimumBackendVersion: string | null;
+  assignedUserId: string | null;
+  assignedUserName: string | null;
   peripherals: HardwarePeripheral[];
   registerConfig?: CashRegisterConfig;
 }
@@ -133,22 +136,44 @@ export interface SystemStatusSnapshot {
   status: SystemStatus;
 }
 
+export interface HealthComponent {
+  status: "UP" | "DOWN" | "WARNING" | "UNKNOWN";
+  [key: string]: unknown;
+}
+
+export interface SystemHealthCheck {
+  status: "HEALTHY" | "DEGRADED";
+  checkedAt: string;
+  api: HealthComponent;
+  database: HealthComponent;
+  disk: HealthComponent & { totalGB: number; freeGB: number; usedGB: number; usedPercent: number };
+  memory: HealthComponent & { heapUsedMB: number; heapMaxMB: number; heapUsedPercent: number };
+  connectionPool: HealthComponent & { totalConnections: number; activeConnections: number; idleConnections: number; threadsAwaiting: number };
+  backup: HealthComponent & { count: number; lastBackup: string | null; lastBackupSize: number; hoursSinceBackup: number };
+  sync: HealthComponent & { online: boolean; latencyMs: number | null; mode: string };
+  terminals: HealthComponent & { total: number; active: number };
+}
+
 interface TerminalGateway {
   addPeripheral(terminalId: string, input: PeripheralInput): Promise<HardwarePeripheral>;
   approveTerminal(terminalId: string): Promise<Terminal>;
+  assignTerminalUser(terminalId: string, userId: string | null): Promise<Terminal>;
   blockTerminal(terminalId: string): Promise<Terminal>;
   deactivateTerminal(terminalId: string): Promise<Terminal>;
   getHardwareConfig(): Promise<HardwareBridgeConfig>;
   getCashRegisterConfig(terminalId: string): Promise<CashRegisterConfig>;
   getSystemStatus(signal?: AbortSignal): Promise<SystemStatusSnapshot>;
+  getHealthCheck(signal?: AbortSignal): Promise<SystemHealthCheck>;
   getTerminal(terminalId: string): Promise<Terminal>;
   getTerminalHealth(terminalId: string): Promise<TerminalHealth>;
   heartbeat(terminalId: string): Promise<void>;
   listBranches(pharmacyId: string): Promise<BranchSummary[]>;
   listTerminals(): Promise<Terminal[]>;
+  pairByCode(code: string): Promise<Terminal>;
   registerTerminal(input: TerminalInput): Promise<Terminal>;
   regenerateApiKey(terminalId: string): Promise<Terminal>;
   removePeripheral(peripheralId: string): Promise<void>;
+  startPairing(terminalId: string): Promise<{ terminalId: string; code: string; expiresAt: string }>;
   updateCashRegisterConfig(terminalId: string, input: CashRegisterConfig): Promise<CashRegisterConfig>;
   updatePeripheralStatus(peripheralId: string, status: PeripheralStatus): Promise<HardwarePeripheral>;
   updateTerminal(terminalId: string, input: TerminalInput): Promise<Terminal>;
@@ -172,6 +197,38 @@ class LiveTerminalGateway implements TerminalGateway {
       path(`/terminals/${terminalId}/approve`),
       { method: "POST" },
     );
+    return response.data;
+  }
+
+  async assignTerminalUser(terminalId: string, userId: string | null) {
+    const response = await apiRequest<Terminal>(
+      path(`/terminals/${terminalId}/assign-user`),
+      { body: { userId }, method: "POST" },
+    );
+    return response.data;
+  }
+
+  async pairByCode(code: string) {
+    const response = await apiRequest<Terminal>(path("/terminals/pair"), {
+      body: {
+        code,
+        platform: typeof navigator !== "undefined" ? navigator.platform?.slice(0, 30) : null,
+        osVersion: typeof navigator !== "undefined" ? navigator.userAgent.slice(0, 30) : null,
+        browser: typeof navigator !== "undefined" && /Mobi|Android|iPhone/.test(navigator.userAgent)
+          ? "Mobile"
+          : "Desktop",
+      },
+      method: "POST",
+    });
+    return response.data;
+  }
+
+  async startPairing(terminalId: string) {
+    const response = await apiRequest<{
+      terminalId: string;
+      code: string;
+      expiresAt: string;
+    }>(path(`/terminals/${terminalId}/pairing-code`), { method: "POST" });
     return response.data;
   }
 
@@ -208,6 +265,14 @@ class LiveTerminalGateway implements TerminalGateway {
       signal,
     });
     return { requestId: response.meta.requestId, status: response.data };
+  }
+
+  async getHealthCheck(signal?: AbortSignal): Promise<SystemHealthCheck> {
+    const response = await apiRequest<SystemHealthCheck>("/system/health", {
+      cache: "no-store",
+      signal,
+    });
+    return response.data;
   }
 
   async getTerminal(terminalId: string) {
@@ -327,7 +392,7 @@ function previewState(): PreviewTerminalState {
   return {
     terminals: [
       {
-        appVersion: "0.2.0",
+        appVersion: "0.2.1",
         branchId: "preview-main",
         branchName: "Main branch",
         firmwareVersion: null,
@@ -348,6 +413,8 @@ function previewState(): PreviewTerminalState {
         supportedApiVersion: "v1",
         terminalId: "T-PREVIEW",
         terminalType: "WEB",
+        assignedUserId: null,
+        assignedUserName: null,
       },
     ],
   };
@@ -374,7 +441,7 @@ class PreviewTerminalGateway implements TerminalGateway {
     if (!terminal) throw new Error("Terminal not found.");
     const peripheral: HardwarePeripheral = {
       ...input,
-      id: crypto.randomUUID(),
+      id: uuid(),
       status: "UNKNOWN",
     };
     terminal.peripherals.push(peripheral);
@@ -384,6 +451,31 @@ class PreviewTerminalGateway implements TerminalGateway {
 
   async approveTerminal(terminalId: string) {
     return this.changeStatus(terminalId, "ACTIVE");
+  }
+
+  async assignTerminalUser(terminalId: string, userId: string | null) {
+    const state = previewState();
+    const terminal = state.terminals.find(
+      (candidate) => candidate.terminalId === terminalId,
+    );
+    if (!terminal) throw new Error("Terminal not found.");
+    terminal.assignedUserId = userId;
+    savePreview(state);
+    return terminal;
+  }
+
+  async pairByCode(code: string): Promise<Terminal> {
+    throw new Error(
+      `Pairing requires the connected backend; code ${code} was not used.`,
+    );
+  }
+
+  async startPairing(
+    terminalId: string,
+  ): Promise<{ terminalId: string; code: string; expiresAt: string }> {
+    throw new Error(
+      `Pairing requires the connected backend; terminal ${terminalId} cannot generate a code in preview.`,
+    );
   }
 
   async blockTerminal(terminalId: string) {
@@ -424,6 +516,21 @@ class PreviewTerminalGateway implements TerminalGateway {
         databaseName: "preview",
         version: "0.0.1",
       },
+    };
+  }
+
+  async getHealthCheck(): Promise<SystemHealthCheck> {
+    return {
+      status: "HEALTHY",
+      checkedAt: new Date().toISOString(),
+      api: { status: "UP", uptime: "0s" },
+      database: { status: "UP", database: "preview", medicineCount: 7 },
+      disk: { status: "UP", totalGB: 256, freeGB: 180, usedGB: 76, usedPercent: 30 },
+      memory: { status: "UP", heapUsedMB: 128, heapMaxMB: 512, heapUsedPercent: 25 },
+      connectionPool: { status: "UP", totalConnections: 5, activeConnections: 2, idleConnections: 3, threadsAwaiting: 0 },
+      backup: { status: "UP", count: 3, lastBackup: new Date().toISOString(), lastBackupSize: 1024000, hoursSinceBackup: 2 },
+      sync: { status: "UP", online: true, latencyMs: 45, mode: "LOCAL" },
+      terminals: { status: "UP", total: 2, active: 2 },
     };
   }
 
@@ -473,7 +580,7 @@ class PreviewTerminalGateway implements TerminalGateway {
       ...input,
       appVersion: null,
       branchName: input.branchId === "preview-main" ? "Main branch" : null,
-      id: crypto.randomUUID(),
+      id: uuid(),
       lastSeenAt: null,
       lastUpdate: null,
       minimumBackendVersion: "0.0.1",
@@ -482,7 +589,9 @@ class PreviewTerminalGateway implements TerminalGateway {
       registeredBy: "owner@preview.local",
       status: "PENDING",
       supportedApiVersion: "v1",
-      terminalId: `T-${crypto.randomUUID().slice(0, 8).toUpperCase()}`,
+      terminalId: `T-${uuid().slice(0, 8).toUpperCase()}`,
+      assignedUserId: null,
+      assignedUserName: null,
     };
     state.terminals.push(terminal);
     savePreview(state);

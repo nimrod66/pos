@@ -1,8 +1,9 @@
 import {
-  API_BASE_URL,
+  getApiBaseUrl,
   CSRF_HEADER_NAME,
 } from "@/lib/api-config";
 import { getCsrfHeaderName, getCsrfToken } from "@/lib/csrf-token";
+import { uuid } from "./uuid";
 import type {
   ApiErrorResponse,
   ApiFieldError,
@@ -99,7 +100,7 @@ export async function apiRequest<T>(
   const headers = new Headers(suppliedHeaders);
   const method = (requestInit.method ?? "GET").toUpperCase();
   const csrfToken = getCsrfToken();
-  const requestId = crypto.randomUUID();
+  const requestId = uuid();
 
   headers.set("Accept", "application/json");
   headers.set("X-Request-ID", requestId);
@@ -123,7 +124,7 @@ export async function apiRequest<T>(
 
   let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, {
+    response = await fetch(`${getApiBaseUrl()}${path}`, {
       ...requestInit,
       body: body === undefined ? undefined : JSON.stringify(body),
       credentials: "include",

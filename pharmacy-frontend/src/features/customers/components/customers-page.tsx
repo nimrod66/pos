@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  History,
   Mail,
   Pencil,
   Phone,
@@ -11,15 +12,18 @@ import {
   UserRoundPlus,
   X,
 } from "lucide-react";
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 
 import { PrimaryButton, SecondaryButton } from "@/components/ui/buttons";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { EmptyState } from "@/components/ui/empty-state";
+import { PaginationControls, usePagination } from "@/components/ui/pagination";
 import {
   Field,
   FormError,
   Input,
+  Select,
   Textarea,
 } from "@/components/ui/form-controls";
 import { PageHeader } from "@/components/ui/page-header";
@@ -41,6 +45,11 @@ const emptyInput: CustomerInput = {
   lastName: null,
   notes: null,
   phoneNumber: null,
+  kraPin: null,
+  dateOfBirth: null,
+  bloodType: null,
+  allergies: null,
+  medicalHistory: null,
 };
 
 function errorMessage(error: unknown, fallback: string) {
@@ -66,6 +75,7 @@ export function CustomersPage() {
   const [deleteTarget, setDeleteTarget] = useState<Customer | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [draft, setDraft] = useState<CustomerInput>(emptyInput);
+  const customersPage = usePagination(customers, 25);
 
   const loadCustomers = useCallback(async (search = "") => {
     setLoading(true);
@@ -101,8 +111,13 @@ export function CustomersPage() {
       email: customer.email,
       firstName: customer.firstName,
       lastName: customer.lastName,
+      kraPin: customer.kraPin,
       notes: customer.notes,
       phoneNumber: customer.phoneNumber,
+      dateOfBirth: customer.dateOfBirth ?? null,
+      bloodType: customer.bloodType ?? null,
+      allergies: customer.allergies ?? null,
+      medicalHistory: customer.medicalHistory ?? null,
     });
     setError(null);
     setFormOpen(true);
@@ -134,6 +149,7 @@ export function CustomersPage() {
       address: draft.address?.trim() || null,
       email: draft.email?.trim() || null,
       firstName,
+      kraPin: draft.kraPin?.trim() || null,
       lastName: draft.lastName?.trim() || null,
       notes: draft.notes?.trim() || null,
       phoneNumber: draft.phoneNumber?.trim() || null,
@@ -245,6 +261,9 @@ export function CustomersPage() {
                 onChange={(event) => update("address", event.target.value)}
               />
             </Field>
+              <Field label="KRA PIN (B2B)">
+                <Input value={draft.kraPin ?? ""} onChange={(event) => update("kraPin", event.target.value)} />
+              </Field>
             <Field label="Notes">
               <Textarea
                 className="min-h-10"
@@ -253,6 +272,44 @@ export function CustomersPage() {
                 onChange={(event) => update("notes", event.target.value)}
               />
             </Field>
+          </div>
+          <div className="mt-4 border-t border-[var(--border)] pt-4">
+            <h3 className="text-sm font-semibold text-[var(--text-muted)]">Medical Information</h3>
+            <div className="mt-3 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              <Field label="Date of birth">
+                <Input
+                  type="date"
+                  value={draft.dateOfBirth ?? ""}
+                  onChange={(event) => update("dateOfBirth", event.target.value || null)}
+                />
+              </Field>
+              <Field label="Blood type">
+                <Select value={draft.bloodType ?? ""} onChange={(event) => update("bloodType", event.target.value || null)}>
+                  <option value="">Select</option>
+                  {["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"].map((bt) => (
+                    <option key={bt} value={bt}>{bt}</option>
+                  ))}
+                </Select>
+              </Field>
+              <Field label="Allergies">
+                <Input
+                  placeholder="e.g. Penicillin, Sulfa"
+                  value={draft.allergies ?? ""}
+                  onChange={(event) => update("allergies", event.target.value)}
+                />
+              </Field>
+              <div className="sm:col-span-2">
+                <Field label="Medical history">
+                  <Textarea
+                    className="min-h-10"
+                    rows={2}
+                    placeholder="Chronic conditions, past surgeries, etc."
+                    value={draft.medicalHistory ?? ""}
+                    onChange={(event) => update("medicalHistory", event.target.value)}
+                  />
+                </Field>
+              </div>
+            </div>
           </div>
           <div className="mt-4">
             <FormError message={error} />
@@ -307,13 +364,13 @@ export function CustomersPage() {
                   <th className="px-4 py-3 font-semibold">Address</th>
                   <th className="px-4 py-3 text-right font-semibold">Points</th>
                   <th className="px-4 py-3 font-semibold">Added</th>
-                  <th className="w-24 px-3 py-3">
+                  <th className="w-28 px-3 py-3">
                     <span className="sr-only">Actions</span>
                   </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border)]">
-                {customers.map((customer) => (
+                {customersPage.pageRows.map((customer) => (
                   <tr key={customer.id} className="hover:bg-[var(--surface-muted)]/60">
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-3">
@@ -350,28 +407,40 @@ export function CustomersPage() {
                       {formatDate(customer.createdAt.slice(0, 10))}
                     </td>
                     <td className="px-3 py-3">
-                      {canWrite ? (
-                        <div className="flex justify-end gap-1">
-                          <button
-                            type="button"
-                            title={`Edit ${fullName(customer)}`}
-                            aria-label={`Edit ${fullName(customer)}`}
+                      <div className="flex justify-end gap-1">
+                        {canRead ? (
+                          <Link
+                            href={`/customers/${customer.id}`}
+                            title={`View history for ${fullName(customer)}`}
+                            aria-label={`View history for ${fullName(customer)}`}
                             className="flex size-9 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-white hover:text-[var(--text)]"
-                            onClick={() => openEdit(customer)}
                           >
-                            <Pencil aria-hidden="true" size={16} />
-                          </button>
-                          <button
-                            type="button"
-                            title={`Delete ${fullName(customer)}`}
-                            aria-label={`Delete ${fullName(customer)}`}
-                            className="flex size-9 items-center justify-center rounded-md text-[var(--danger)] hover:bg-[var(--danger-soft)]"
-                            onClick={() => setDeleteTarget(customer)}
-                          >
-                            <Trash2 aria-hidden="true" size={16} />
-                          </button>
-                        </div>
-                      ) : null}
+                            <History aria-hidden="true" size={16} />
+                          </Link>
+                        ) : null}
+                        {canWrite ? (
+                          <>
+                            <button
+                              type="button"
+                              title={`Edit ${fullName(customer)}`}
+                              aria-label={`Edit ${fullName(customer)}`}
+                              className="flex size-9 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-white hover:text-[var(--text)]"
+                              onClick={() => openEdit(customer)}
+                            >
+                              <Pencil aria-hidden="true" size={16} />
+                            </button>
+                            <button
+                              type="button"
+                              title={`Delete ${fullName(customer)}`}
+                              aria-label={`Delete ${fullName(customer)}`}
+                              className="flex size-9 items-center justify-center rounded-md text-[var(--danger)] hover:bg-[var(--danger-soft)]"
+                              onClick={() => setDeleteTarget(customer)}
+                            >
+                              <Trash2 aria-hidden="true" size={16} />
+                            </button>
+                          </>
+                        ) : null}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -393,6 +462,13 @@ export function CustomersPage() {
             }
           />
         )}
+        <PaginationControls
+          page={customersPage.page}
+          pageCount={customersPage.pageCount}
+          total={customersPage.total}
+          pageSize={customersPage.pageSize}
+          onPage={customersPage.setPage}
+        />
       </section>
 
       <ConfirmDialog
